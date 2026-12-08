@@ -85,7 +85,7 @@ echo "Release metadata and Composer deletion/ownership regression fixtures passe
 # Run the shipped entry point with all external work confined to this fixture.
 fixture="$scratch/network"
 mkdir -p "$fixture/bin" "$fixture/Scripts" "$fixture/Tests"
-export DEVELOPER_DIR="$fixture/Xcode/Contents/Developer"
+NETWORK_DEVELOPER_DIR="${DEVELOPER_DIR:-$fixture/Xcode/Contents/Developer}"
 cp "$root/Scripts/release-local.sh" "$root/Scripts/release-metadata.sh" "$fixture/Scripts/"
 sed 's|/usr/bin/swift|swift|g' "$fixture/Scripts/release-local.sh" > "$fixture/script.tmp"
 mv "$fixture/script.tmp" "$fixture/Scripts/release-local.sh"
@@ -188,6 +188,7 @@ run_network_fixture() {
     rm -f "$fixture/count" "$fixture/calls" "$fixture/pids"
     local status=0
     PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET="$target" MODE="$mode" \
+        DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
         TINYCAST_NETWORK_TIMEOUT=1 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
         "$fixture/Scripts/release-local.sh" "$@" > "$fixture/log" 2> "$fixture/stderr" || status=$?
     cat "$fixture/stderr" >> "$fixture/log"
@@ -276,6 +277,7 @@ test "$(wc -l < "$fixture/cleaned" | tr -d ' ')" = 3
 test ! -e "$fixture/lock"
 rm -f "$fixture/cleaned" "$fixture/pids"
 PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET='git fetch' MODE=graceful \
+    DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
     TINYCAST_NETWORK_TIMEOUT=30 \
     /bin/bash "$fixture/Scripts/release-local.sh" > "$fixture/log" 2>&1 &
 owner=$!
@@ -299,6 +301,7 @@ for target in 'git fetch' 'gh api repos/abue-ammar/tinycast/releases/latest'; do
         rm -f "$fixture/count" "$fixture/calls" "$fixture/pids"
         # Perl resets INT inherited as ignored by asynchronous shell jobs.
         PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET="$target" MODE=hang \
+            DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
             TINYCAST_NETWORK_TIMEOUT=30 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
             perl -e '$SIG{INT}="DEFAULT"; exec @ARGV' /bin/bash \
             "$fixture/Scripts/release-local.sh" > "$fixture/log" 2>&1 &
@@ -347,6 +350,7 @@ for phase in capture backoff tests build notify; do
                 ;;
         esac
         PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET="$target" MODE="$mode" \
+            DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
             TINYCAST_NETWORK_TIMEOUT=30 TINYCAST_NETWORK_RETRY_DELAYS='30 30' \
             perl -MPOSIX=setsid -e 'setsid() >= 0 or die $!; $SIG{INT}="DEFAULT"; exec @ARGV' \
             /bin/bash "$fixture/Scripts/release-local.sh" > "$fixture/log" 2>&1 &
@@ -477,6 +481,7 @@ for mode in once always hang; do
     rm -f "$fixture/count" "$fixture/calls" "$fixture/pids"
     started=$SECONDS
     PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET='swift -e' MODE="$mode" \
+        DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
         TINYCAST_NETWORK_TIMEOUT=1 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
         /bin/bash "$fixture/Scripts/release-local.sh" > "$fixture/log" 2>&1
     test "$(cat "$fixture/count")" = 1
@@ -499,6 +504,7 @@ done
 for args in '--dry-run' ''; do
     rm -f "$fixture/calls"
     PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET=none MODE=released \
+        DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
         TINYCAST_NETWORK_TIMEOUT=1 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
         /bin/bash "$fixture/Scripts/release-local.sh" $args > "$fixture/log" 2>&1
     if grep -q '^swift -e$' "$fixture/calls"; then exit 1; fi
@@ -704,7 +710,13 @@ run_mini_fixture() {
         cat "$mini/log" >&2
         exit 1
     fi
-    test -z "$(find "$mini" -maxdepth 1 -name '.tinycast-release.*' -print)"
+    local leftover
+    for leftover in "$mini"/.tinycast-release.*; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+            echo "Mini left a scratch entry: $leftover" >&2
+            exit 1
+        fi
+    done
 }
 
 mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version 0.17.0 --build-number 43)
@@ -749,11 +761,16 @@ assert all(type(manifest[key]) is type(value) for key, value in expected.items()
 PYTEST
 done
 
-for ((i=0; i<8; i+=2)); do
-    flag="${mini_args[i]}"
-    run_mini_fixture "$flag omitted" "$flag" 43 "${mini_args[@]:0:i}" "${mini_args[@]:i+2}"
-    run_mini_fixture "$flag without value" "Missing value for $flag" 43 "${mini_args[@]:0:i}" "$flag" "${mini_args[@]:i+2}"
-    run_mini_fixture "$flag malformed" "$flag" 43 "${mini_args[@]:0:i+1}" invalid "${mini_args[@]:i+2}"
+for flag in --commit --expected-tree --base-version --build-number; do
+    set --
+    for ((i=0; i<${#mini_args[@]}; i+=2)); do
+        if [ "${mini_args[i]}" != "$flag" ]; then
+            set -- "$@" "${mini_args[i]}" "${mini_args[i+1]}"
+        fi
+    done
+    run_mini_fixture "$flag omitted" "$flag" 43 "$@"
+    run_mini_fixture "$flag without value" "Missing value for $flag" 43 "$@" "$flag"
+    run_mini_fixture "$flag malformed" "$flag" 43 "$@" "$flag" invalid
 done
 for invalid in 0 01 -1 9223372036854775808 100000000000000000000; do
     run_mini_fixture invalid-build --build-number 43 "${mini_args[@]:0:6}" --build-number "$invalid"
