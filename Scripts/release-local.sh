@@ -1,6 +1,7 @@
 #!/bin/bash
 # Follow the latest official release and publish it as a Composer stable build from this Mac.
-# Usage: ./Scripts/release-local.sh [--dry-run] [--release-main]
+# Usage: ./Scripts/release-local.sh [--dry-run] [--release-main [--main-only]]
+#        ./Scripts/release-local.sh --mini --commit SHA --expected-tree SHA --base-version X.Y.Z --build-number N
 # A local port of sync-upstream.yml and release.yml's `build` job, for a fork without Actions.
 # Exit 0: released, or nothing to do. 1: a step failed. 2: the merge conflicts; it is left in place.
 # --release-main publishes main's own changes when upstream has nothing new.
@@ -22,6 +23,12 @@ GIT_EMAIL="62029692+tehss1@users.noreply.github.com"
 APP_INTENTS_NOTICE='appintentsmetadataprocessor\[[0-9]+:[0-9]+\] warning: Metadata extraction skipped[.,]'
 DRY_RUN=false
 RELEASE_MAIN=false
+MAIN_ONLY=false
+MINI=false
+COMMIT_SHA=""
+EXPECTED_TREE=""
+BASE_VERSION=""
+BUILD_NUMBER=""
 STEP="setup"
 CONFLICT=false
 SCRATCH=""
@@ -177,6 +184,11 @@ show_log() {
 
 finish() {
     local status=$?
+    if $MINI; then
+        [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
+        if [ "$status" -ne 0 ]; then echo "✗ Failed during: ${STEP}" >&2; fi
+        exit "$status"
+    fi
     [ -z "${NETWORK_FILE:-}" ] || rm -f "$NETWORK_FILE"
     if [ -n "$SCRATCH" ]; then
         git worktree remove --force "$SCRATCH/baseline" 2>/dev/null || true
@@ -221,12 +233,230 @@ debug_build_warnings() {
         sort -u)"
 }
 
+verify_arm64() {
+    local app="$1" bin slices
+    for bin in "$app/Contents/MacOS/${DISPLAY_NAME}" "$app/Contents/Helpers/ClipboardTextHelper" \
+        "$app/Contents/Helpers/FileIndexHelper" \
+        "$app/Contents/Helpers/Tinycast Dictation.app/Contents/MacOS/Tinycast Dictation"; do
+        slices="$(lipo -archs "$bin")" || die "${bin##*/}: could not read architectures"
+        [ "$slices" = arm64 ] || die "${bin##*/}: expected arm64 alone, got '$slices'"
+    done
+}
+
+verify_mini_artifact_names() {
+    local expected_version="$1" release_tag="$2" dmg_file="$3" zip_file="$4"
+    [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-composer\.[1-9][0-9]*$ ]] ||
+        die "Expected a stable Composer release tag"
+    [ "$release_tag" = "v$expected_version" ] || die "Unexpected release tag"
+    [ "$dmg_file" = "Tinycast-${expected_version}.dmg" ] || die "Unexpected DMG filename"
+    [ "$zip_file" = "Tinycast-${expected_version}.zip" ] || die "Unexpected ZIP filename"
+}
+
+run_mini_release() {
+    local repo="$1" LC_ALL=C
+    step "Validating the Mini release inputs"
+    [[ "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || die "Expected a lowercase 40-hex --commit"
+    [[ "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]] || die "Expected a lowercase 40-hex --expected-tree"
+    [[ "$BASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+        die "Expected --base-version MAJOR.MINOR.PATCH"
+    [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || die "Expected a positive --build-number"
+    local max_build_number=9223372036854775807
+    # shellcheck disable=SC2071 # Compare decimal strings to avoid overflowing shell arithmetic.
+    if [ "${#BUILD_NUMBER}" -gt "${#max_build_number}" ] ||
+        { [ "${#BUILD_NUMBER}" -eq "${#max_build_number}" ] && [[ "$BUILD_NUMBER" > "$max_build_number" ]]; }; then
+        die "--build-number exceeds the signed 64-bit limit"
+    fi
+    [ ! -e .git ] && [ ! -L .git ] || die "Mini mode requires a source directory without .git"
+    local version_file=Config/composer-base-version
+    [ -f "$version_file" ] && [ ! -L "$version_file" ] ||
+        die "$version_file must be a regular file"
+    python3 -I - "$version_file" "$BASE_VERSION" <<'PY' || die "$version_file must contain one line matching --base-version"
+from pathlib import Path
+import sys
+
+lines = Path(sys.argv[1]).read_bytes().splitlines()
+sys.exit(not (len(lines) == 1 and lines[0].strip() == sys.argv[2].encode("ascii")))
+PY
+
+    local keychain="${TINYCAST_SIGNING_KEYCHAIN:-}" signing_sha1="${TINYCAST_EXPECTED_SIGNING_SHA1:-}"
+    local leaf_sha256="${TINYCAST_EXPECTED_LEAF_SHA256:-}" requirement="${TINYCAST_EXPECTED_DESIGNATED_REQ:-}"
+    [ -f "$keychain" ] && [ ! -L "$keychain" ] && [[ "$keychain" != *[[:space:]]* ]] ||
+        die "TINYCAST_SIGNING_KEYCHAIN must be a regular file with a whitespace-free path"
+    [[ "$signing_sha1" =~ ^[0-9A-F]{40}$ ]] || die "Invalid TINYCAST_EXPECTED_SIGNING_SHA1"
+    [[ "$leaf_sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid TINYCAST_EXPECTED_LEAF_SHA256"
+    [ -n "$requirement" ] || die "Missing TINYCAST_EXPECTED_DESIGNATED_REQ"
+
+    step "Checking the Mini signing identity"
+    local identities certificate
+    identities="$(security find-identity -v -p codesigning "$keychain")" ||
+        die "Could not discover signing identities in the Mini keychain"
+    awk -v expected="$signing_sha1" '
+        $1 ~ /^[0-9]+\)$/ { identities++; sha = $2 }
+        $2 == "valid" && $3 == "identities" && $4 == "found" { summaries++; valid = $1 }
+        END { exit !(identities == 1 && sha == expected && summaries == 1 && valid == 1) }
+    ' <<< "$identities" || die "Expected exactly one valid signing identity with the configured SHA-1"
+    certificate="$(security find-certificate -a -c "$IDENTITY" -p "$keychain")" ||
+        die "Could not discover certificates in the Mini keychain"
+    python3 -I - "$leaf_sha256" 3<<< "$certificate" <<'PY' ||
+import base64
+import hashlib
+import os
+import re
+import sys
+
+with os.fdopen(3, "rb") as source:
+    pem = source.read().strip()
+match = re.fullmatch(
+    rb"-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=\r\n]+)\r?\n-----END CERTIFICATE-----", pem,
+)
+if match is None:
+    sys.exit(1)
+der = base64.b64decode(b"".join(match[1].splitlines()), validate=True)
+sys.exit(not der or hashlib.sha256(der).hexdigest() != sys.argv[1])
+PY
+        die "Expected exactly one PEM certificate with the configured leaf SHA-256"
+
+    step "Computing Mini release metadata"
+    SCRATCH="$(mktemp -d "$repo/.tinycast-release.XXXXXX")" || die "Could not create release scratch directory"
+    local meta="$SCRATCH/metadata" full_version release_tag dmg_file zip_file
+    GITHUB_RUN_NUMBER="$BUILD_NUMBER" GITHUB_REPOSITORY="$FORK_REPO" CHANNEL=stable \
+        BASE_VERSION="$BASE_VERSION" ./Scripts/release-metadata.sh "$meta" ||
+        die "Could not derive Mini release metadata"
+    full_version="$(sed -n 's/^full_version=//p' "$meta")"
+    release_tag="v${full_version}"
+    dmg_file="$(sed -n 's/^dmg_file=//p' "$meta")"
+    zip_file="$(sed -n 's/^zip_file=//p' "$meta")"
+    verify_mini_artifact_names "${BASE_VERSION}-composer.${BUILD_NUMBER}" "$release_tag" "$dmg_file" "$zip_file"
+    [ "$full_version" = "${BASE_VERSION}-composer.${BUILD_NUMBER}" ] || die "Unexpected full version"
+    [ "$(sed -n 's/^display_name=//p' "$meta")" = "$DISPLAY_NAME" ] || die "Unexpected display name"
+    [ "$(sed -n 's/^bundle_id=//p' "$meta")" = "$BUNDLE_ID" ] || die "Unexpected bundle identifier"
+
+    step "Building the signed Mini Release app"
+    local derived="$SCRATCH/DerivedData" app
+    app="$derived/Build/Products/Release/${DISPLAY_NAME}.app"
+    if ! xcodebuild -project Tinycast.xcodeproj -scheme Tinycast -configuration Release \
+        -derivedDataPath "$derived" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+        CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$signing_sha1" \
+        OTHER_CODE_SIGN_FLAGS="--timestamp=none --keychain $keychain" \
+        PRODUCT_NAME="$DISPLAY_NAME" TINYCAST_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+        TINYCAST_UPDATE_REPOSITORY="$FORK_REPO" MARKETING_VERSION="$full_version" \
+        CURRENT_PROJECT_VERSION="$BUILD_NUMBER" build > "$SCRATCH/release.log" 2>&1; then
+        show_log "$SCRATCH/release.log"
+        die "The Mini Release build failed"
+    fi
+
+    step "Packaging the Mini DMG and ZIP"
+    local stage="$SCRATCH/stage" stage_dist="$SCRATCH/dist"
+    mkdir -p "$stage" "$stage_dist" || die "Could not create package staging directories"
+    cp -R "$app" "$stage/" || die "Could not stage the built app"
+    ln -s /Applications "$stage/Applications" || die "Could not stage the Applications link"
+    diskutil image create from "$stage" --format UDZO --volumeName "$DISPLAY_NAME" "$stage_dist/$dmg_file" ||
+        die "Could not create the DMG"
+    ditto -c -k --keepParent --sequesterRsrc "$app" "$stage_dist/$zip_file" ||
+        die "Could not create the ZIP"
+
+    step "Verifying the packaged Mini app"
+    local roundtrip="$SCRATCH/zip-roundtrip" certs="$SCRATCH/rt-certs" rt_app extracted_leaf
+    rt_app="$roundtrip/${DISPLAY_NAME}.app"
+    rm -rf "$roundtrip" "$certs" || die "Could not clear ZIP verification directories"
+    mkdir -p "$roundtrip" "$certs" || die "Could not create ZIP verification directories"
+    ditto -x -k "$stage_dist/$zip_file" "$roundtrip" || die "Could not extract the ZIP"
+    [ -d "$rt_app" ] && [ ! -L "$rt_app" ] || die "Missing or invalid extracted app"
+    command -v xattr >/dev/null || die "Could not find xattr for quarantine verification"
+    if xattr -p com.apple.quarantine "$rt_app" >/dev/null 2>&1; then
+        die "The extracted app is quarantined"
+    fi
+    codesign --verify --deep --strict --verbose=4 -R "=$requirement" "$rt_app" ||
+        die "The extracted app failed designated requirement verification"
+    ./Scripts/verify-signature.sh "$rt_app" || die "The extracted app failed signature verification"
+    (cd "$certs" && codesign -d --extract-certificates=rt "$rt_app" 2>/dev/null) ||
+        die "Could not extract the signing certificate from the ZIP app"
+    [ -f "$certs/rt0" ] && [ ! -L "$certs/rt0" ] || die "Missing or invalid extracted leaf certificate"
+    extracted_leaf="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$certs/rt0")" ||
+        die "Could not hash the extracted leaf certificate"
+    [ "$extracted_leaf" = "$leaf_sha256" ] || die "Extracted leaf SHA-256 mismatch"
+
+    local plistbuddy plist="$rt_app/Contents/Info.plist" field value
+    plistbuddy="$(command -v PlistBuddy 2>/dev/null || printf '%s' /usr/libexec/PlistBuddy)"
+    for field in "CFBundleIdentifier=$BUNDLE_ID" "CFBundleShortVersionString=$full_version" \
+        "CFBundleVersion=$BUILD_NUMBER" "TinycastUpdateRepository=$FORK_REPO"; do
+        value="$("$plistbuddy" -c "Print :${field%%=*}" "$plist")" ||
+            die "Could not read ${field%%=*} in the extracted app"
+        [ "$value" = "${field#*=}" ] || die "Extracted app has unexpected ${field%%=*}"
+    done
+    if "$plistbuddy" -c 'Print :TinycastUpdatePublicKey' "$plist" >/dev/null 2>&1; then
+        die "The extracted app contains TinycastUpdatePublicKey"
+    fi
+    verify_arm64 "$rt_app"
+    verify_mini_artifact_names "$full_version" "$release_tag" "$dmg_file" "$zip_file"
+    if [ -e "$stage_dist/$zip_file.sig" ] || [ -L "$stage_dist/$zip_file.sig" ]; then
+        die "The Mini ZIP has an unexpected detached signature"
+    fi
+
+    step "Writing the Mini release manifest"
+    python3 -I - "$stage_dist" "$COMMIT_SHA" "$EXPECTED_TREE" "$BASE_VERSION" "$BUILD_NUMBER" \
+        "$full_version" "$release_tag" "$DISPLAY_NAME" "$BUNDLE_ID" "$dmg_file" "$zip_file" \
+        "$signing_sha1" "$leaf_sha256" <<'PY' || die "Could not write a manifest for the staged artifacts"
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+stage_dist = Path(sys.argv[1])
+manifest = dict(zip((
+    "commit_sha", "tree_sha", "base_version", "build_number", "full_version",
+    "release_tag", "display_name", "bundle_id", "dmg_file", "zip_file",
+    "signing_sha1", "leaf_sha256",
+), sys.argv[2:]))
+manifest["build_number"] = int(manifest["build_number"])
+manifest["designated_req_verified"] = True
+for kind in ("dmg", "zip"):
+    artifact = stage_dist / manifest[f"{kind}_file"]
+    if artifact.is_symlink() or not artifact.is_file():
+        sys.exit(f"Invalid artifact: {artifact.name}")
+    digest = hashlib.sha256()
+    size = 0
+    with artifact.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+            size += len(block)
+    if size == 0:
+        sys.exit(f"Empty artifact: {artifact.name}")
+    manifest[f"{kind}_size"] = size
+    manifest[f"{kind}_sha256"] = digest.hexdigest()
+with (stage_dist / "manifest.json").open("x", encoding="utf-8") as output:
+    json.dump(manifest, output, indent=2)
+    output.write("\n")
+if {entry.name for entry in stage_dist.iterdir()} != {
+    manifest["dmg_file"], manifest["zip_file"], "manifest.json",
+}:
+    sys.exit("Unexpected entries in staged dist")
+PY
+    rm -rf "$repo/dist" || die "Could not clear the previous dist"
+    mv "$stage_dist" "$repo/dist" || die "Could not move the verified artifacts into dist"
+    echo "✓ Packaged $release_tag in $repo/dist"
+}
+
 main() {
-    for arg in "$@"; do
+    local arg
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        shift
         case "$arg" in
             --dry-run) DRY_RUN=true ;;
             --release-main) RELEASE_MAIN=true ;;
-            *) echo "usage: $0 [--dry-run] [--release-main]" >&2; exit 1 ;;
+            --main-only) MAIN_ONLY=true ;;
+            --mini) MINI=true ;;
+            --commit|--expected-tree|--base-version|--build-number)
+                [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "Missing value for $arg"
+                case "$arg" in
+                    --commit) COMMIT_SHA="$1" ;;
+                    --expected-tree) EXPECTED_TREE="$1" ;;
+                    --base-version) BASE_VERSION="$1" ;;
+                    --build-number) BUILD_NUMBER="$1" ;;
+                esac
+                shift ;;
+            *) die "Unknown release option: $arg" ;;
         esac
     done
 
@@ -234,6 +464,11 @@ main() {
     local repo
     repo="$(pwd -P)"
     trap finish EXIT
+    if $MINI; then
+        run_mini_release "$repo"
+        return
+    fi
+    if $MAIN_ONLY && ! $RELEASE_MAIN; then die "--main-only requires --release-main or --mini"; fi
 
     step "Checking the checkout"
     if [ -n "$(git status --porcelain --untracked-files=no)" ] || [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
@@ -266,6 +501,9 @@ main() {
     grep -q "^${tag}-composer\." <<< "$published" && released=true
     git merge-base --is-ancestor "refs/upstream/${tag}" origin/main && merged=true || merged=false
     echo "Official release: ${tag} (on main: ${merged}, Composer release exists: ${released})"
+    if $MAIN_ONLY && [ "$merged" != true ]; then
+        die "--main-only refuses to merge pending upstream tag $tag"
+    fi
 
     if [ "$merged" = true ] && [ "$released" = true ]; then
         if $RELEASE_MAIN; then
@@ -288,7 +526,7 @@ main() {
 
     step "Merging ${tag} into ${SYNC_BRANCH}"
     # A rerun after a resolved conflict continues from the commit that resolved it.
-    if [ "$START_BRANCH" = "$SYNC_BRANCH" ] &&
+    if ! $MAIN_ONLY && [ "$START_BRANCH" = "$SYNC_BRANCH" ] &&
         git merge-base --is-ancestor "refs/upstream/${tag}" HEAD &&
         git merge-base --is-ancestor origin/main HEAD; then
         echo "Resuming from $(git rev-parse --short HEAD) on ${SYNC_BRANCH}"
@@ -344,7 +582,7 @@ main() {
     local warnings baseline_warnings new_warnings
     debug_build_warnings "$repo" "$SCRATCH/DerivedData-Debug" "$SCRATCH/debug.log"
     warnings="$BUILD_WARNINGS"
-    if [ "$(git rev-parse HEAD^{tree})" = "$(git rev-parse origin/main^{tree})" ]; then
+    if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'origin/main^{tree}')" ]; then
         echo "Same tree as origin/main, so no warning can be new."
         baseline_warnings="$warnings"
     else
@@ -412,13 +650,7 @@ main() {
     echo "✓ $app"
 
     step "Asserting the build is arm64-only"
-    local bin slices
-    for bin in "$app/Contents/MacOS/${DISPLAY_NAME}" "$app/Contents/Helpers/ClipboardTextHelper" \
-        "$app/Contents/Helpers/FileIndexHelper" \
-        "$app/Contents/Helpers/Tinycast Dictation.app/Contents/MacOS/Tinycast Dictation"; do
-        slices="$(lipo -archs "$bin")"
-        [ "$slices" = "arm64" ] || die "${bin##*/}: expected arm64 alone, got '$slices'"
-    done
+    verify_arm64 "$app"
     echo "✓ arm64 only"
 
     step "Asserting the signature is notarizable"

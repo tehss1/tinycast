@@ -85,6 +85,7 @@ echo "Release metadata and Composer deletion/ownership regression fixtures passe
 # Run the shipped entry point with all external work confined to this fixture.
 fixture="$scratch/network"
 mkdir -p "$fixture/bin" "$fixture/Scripts" "$fixture/Tests"
+export DEVELOPER_DIR="$fixture/Xcode/Contents/Developer"
 cp "$root/Scripts/release-local.sh" "$root/Scripts/release-metadata.sh" "$fixture/Scripts/"
 sed 's|/usr/bin/swift|swift|g' "$fixture/Scripts/release-local.sh" > "$fixture/script.tmp"
 mv "$fixture/script.tmp" "$fixture/Scripts/release-local.sh"
@@ -141,6 +142,7 @@ if [ "$key" = "$TARGET" ]; then
 fi
 case "$command $1" in
     'git branch') [[ "$*" != *--show-current* ]] || echo fixture ;;
+    'git merge-base') if [ "$MODE" = pending ]; then exit 1; fi ;;
     'git rev-parse') echo fixture-sha ;;
     'git ls-remote')
         if [ "$3" = --tags ] || [ "$MODE" = missing ]; then exit 2; fi ;;
@@ -182,15 +184,16 @@ done
 chmod +x "$fixture/bin/"* "$fixture/Scripts/"* "$fixture/Tests/"*
 run_network_fixture() {
     local target="$1" mode="$2" expected="$3" failure_step="${4:-}"
+    if [ "$#" -gt 3 ]; then shift 4; else shift 3; fi
     rm -f "$fixture/count" "$fixture/calls" "$fixture/pids"
     local status=0
     PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET="$target" MODE="$mode" \
         TINYCAST_NETWORK_TIMEOUT=1 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
-        "$fixture/Scripts/release-local.sh" > "$fixture/log" 2> "$fixture/stderr" || status=$?
+        "$fixture/Scripts/release-local.sh" "$@" > "$fixture/log" 2> "$fixture/stderr" || status=$?
     cat "$fixture/stderr" >> "$fixture/log"
     if [ "$status" -ne "$expected" ]; then cat "$fixture/log"; exit 1; fi
     if [ -n "$failure_step" ]; then
-        grep -q "✗ Failed during: $failure_step" "$fixture/log"
+        grep -q "✗ Failed during: $failure_step" "$fixture/log" || { cat "$fixture/log"; exit 1; }
     elif [ "$mode" = always ] && [ "$expected" -eq 0 ]; then
         grep -q 'Warning: release published' "$fixture/stderr"
         if grep -q '✗ Failed during:' "$fixture/log"; then exit 1; fi
@@ -200,6 +203,13 @@ run_network_fixture() {
         grep -q '✓ Released: https://example.invalid/release' "$fixture/log"
     fi
 }
+run_network_fixture none pending 1 'Finding the latest official release' --release-main --main-only
+grep -q -- '--main-only refuses to merge pending upstream tag' "$fixture/log"
+if grep -Eq '^(git -c|git push|gh release create)$' "$fixture/calls"; then exit 1; fi
+run_network_fixture none merged 0 '' --release-main --main-only
+grep -q 'building origin/main as is' "$fixture/log"
+if grep -q '^git -c$' "$fixture/calls"; then exit 1; fi
+
 for target in 'git fetch' 'gh api repos/abue-ammar/tinycast/releases/latest' 'gh release list' \
     'gh release view' 'git ls-remote --tags' 'git ls-remote --heads'; do
     run_network_fixture "$target" once 0
@@ -358,7 +368,7 @@ for phase in capture backoff tests build notify; do
             ps -o ppid= -p "$(head -n1 "$fixture/pids")" >> "$fixture/pids"
         fi
         if [ -n "${TINYCAST_TEST_CANCEL_PROBE:-}" ]; then
-            printf '%s\n' "$owner" $(cat "$fixture/pids") > "$TINYCAST_TEST_CANCEL_PROBE"
+            { printf '%s\n' "$owner"; cat "$fixture/pids"; } > "$TINYCAST_TEST_CANCEL_PROBE"
             wait "$owner"
             exit 1
         fi
@@ -501,3 +511,317 @@ unset NOTIFY_RUNNING
 echo 'Release notification timeout, publish ordering and cancellation fixtures passed.'
 
 # END PR 22: unattended release notification fixtures
+
+mini="$scratch/mini"
+mkdir -p "$mini/bin" "$mini/Scripts" "$mini/Config"
+sed 's|/usr/bin/swift|swift|g' "$root/Scripts/release-local.sh" > "$mini/Scripts/release-local.sh"
+cp "$root/Config/composer-base-version" "$mini/Config/"
+printf 'fixture DER leaf\n' > "$mini/leaf"
+: > "$mini/signing.keychain-db"
+export MINI_FIXTURE="$mini"
+export MINI_COMMIT=0123456789abcdef0123456789abcdef01234567
+export MINI_TREE=abcdef0123456789abcdef0123456789abcdef01
+export MINI_SIGNING_SHA1=0123456789ABCDEF0123456789ABCDEF01234567
+MINI_LEAF_SHA256="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$mini/leaf")"
+export MINI_LEAF_SHA256 MINI_REQUIREMENT='identifier "com.tinycast.app" and anchor trusted'
+export TINYCAST_SIGNING_KEYCHAIN="$mini/signing.keychain-db"
+export TINYCAST_EXPECTED_SIGNING_SHA1="$MINI_SIGNING_SHA1"
+export TINYCAST_EXPECTED_LEAF_SHA256="$MINI_LEAF_SHA256"
+export TINYCAST_EXPECTED_DESIGNATED_REQ="$MINI_REQUIREMENT"
+
+cat > "$mini/bin/forbidden" <<'STUB'
+#!/bin/bash
+echo "${0##*/}" >> "$MINI_FIXTURE/forbidden"
+exit 99
+STUB
+for command in git gh swift curl wget ssh pgrep xcodegen; do
+    ln -s forbidden "$mini/bin/$command"
+done
+for script in release-notes.sh check-composer-retention.sh run-tests.sh lint.sh; do
+    ln -s ../bin/forbidden "$mini/Scripts/$script"
+done
+cat > "$mini/Scripts/release-metadata.sh" <<'STUB'
+#!/bin/bash
+set -eu
+[[ "$CHANNEL" = stable && "$GITHUB_REPOSITORY" = tehss1/tinycast ]]
+"$MINI_ROOT/Scripts/release-metadata.sh" "$1"
+case "$MINI_FAULT" in
+    tag) sed 's/^full_version=.*/full_version=0.17.0-beta.43/' "$1" > "$1.changed" ;;
+    dmg|zip) sed "s/^${MINI_FAULT}_file=.*/${MINI_FAULT}_file=bad.${MINI_FAULT}/" "$1" > "$1.changed" ;;
+    name) sed 's/^display_name=.*/display_name=Tinycast Beta/' "$1" > "$1.changed" ;;
+    bundle) sed 's/^bundle_id=.*/bundle_id=com.tinycast.app.beta/' "$1" > "$1.changed" ;;
+    *) exit 0 ;;
+esac
+mv "$1.changed" "$1"
+STUB
+cat > "$mini/bin/mini-command" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+
+case "${0##*/}" in
+    security)
+        case "$1" in
+            find-identity)
+                [[ "$#" = 5 && "$2 $3 $4" = '-v -p codesigning' ]]
+                test "$5" = "$TINYCAST_SIGNING_KEYCHAIN"
+                identity="$MINI_SIGNING_SHA1"
+                if [ "$MINI_FAULT" = wrong-identity ]; then identity=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; fi
+                printf '  1) %s "Tinycast Self-Signed"\n' "$identity"
+                if [ "$MINI_FAULT" = multi-identity ]; then
+                    printf '  2) %s "Other"\n     2 valid identities found\n' "$identity"
+                else
+                    echo '     1 valid identities found'
+                fi
+                ;;
+            find-certificate)
+                [[ "$#" = 6 && "$2 $3 $4 $5" = '-a -c Tinycast Self-Signed -p' ]]
+                test "$6" = "$TINYCAST_SIGNING_KEYCHAIN"
+                if [ "$MINI_FAULT" = malformed-cert ]; then echo 'No PEM'; exit 0; fi
+                pem="$(base64 < "$MINI_FIXTURE/leaf")"
+                if [ "$MINI_FAULT" = wrong-cert ]; then pem="$(printf 'wrong leaf' | base64)"; fi
+                printf '%s\n' '-----BEGIN CERTIFICATE-----' "$pem" '-----END CERTIFICATE-----'
+                if [ "$MINI_FAULT" = multi-cert ]; then
+                    printf '%s\n' '-----BEGIN CERTIFICATE-----' "$pem" '-----END CERTIFICATE-----'
+                fi
+                ;;
+            *) exit 99 ;;
+        esac
+        ;;
+    xcodebuild)
+        test "$#" = 19
+        test "$1 $2 $3 $4 $5 $6 $7" = '-project Tinycast.xcodeproj -scheme Tinycast -configuration Release -derivedDataPath'
+        app="$8/Build/Products/Release/Tinycast.app"
+        shift 8
+        test "$1 $2 $3 $4" = "ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=$MINI_SIGNING_SHA1"
+        test "$5" = "OTHER_CODE_SIGN_FLAGS=--timestamp=none --keychain $TINYCAST_SIGNING_KEYCHAIN"
+        test "$6 $7 $8" = 'PRODUCT_NAME=Tinycast TINYCAST_BUNDLE_IDENTIFIER=com.tinycast.app TINYCAST_UPDATE_REPOSITORY=tehss1/tinycast'
+        test "$9" = "MARKETING_VERSION=0.17.0-composer.$MINI_BUILD"
+        test "${10}" = "CURRENT_PROJECT_VERSION=$MINI_BUILD"
+        test "${11}" = build
+        mkdir -p "$app"
+        ;;
+    diskutil)
+        [[ "$#" = 9 && "$1 $2 $3" = 'image create from' ]]
+        [[ -d "$4/Tinycast.app" && -L "$4/Applications" ]]
+        test "$5 $6 $7" = '--format UDZO --volumeName'
+        test "$8" = Tinycast
+        printf 'fixture disk image\n' > "$9"
+        ;;
+    ditto)
+        if [ "$1" = -c ]; then
+            [[ "$#" = 6 && "$2 $3 $4" = '-k --keepParent --sequesterRsrc' && -d "$5" ]]
+            printf 'fixture ZIP\n' > "$6"
+            case "$MINI_FAULT" in
+                detached-sig) ln -s missing "$6.sig" ;;
+                extra-dist-file) touch "${6%/*}/extra" ;;
+            esac
+        else
+            [[ "$#" = 4 && "$1 $2" = '-x -k' && -s "$3" && -d "$4" ]]
+            case "$MINI_FAULT" in
+                extract-failed) exit 1 ;;
+                missing-app) exit 0 ;;
+                symlink-app) ln -s "$MINI_FIXTURE" "$4/Tinycast.app" ;;
+                *) mkdir "$4/Tinycast.app" ;;
+            esac
+        fi
+        ;;
+    xattr)
+        [[ "$#" = 3 && "$1 $2" = '-p com.apple.quarantine' && "$3" = */zip-roundtrip/Tinycast.app ]]
+        test "$MINI_FAULT" = quarantine
+        ;;
+    codesign)
+        case "$1" in
+            --verify)
+                [[ "$#" = 7 && "$2 $3 $4 $5" = '--deep --strict --verbose=4 -R' ]]
+                [[ "$6" = "=$MINI_REQUIREMENT" && "$7" = */zip-roundtrip/Tinycast.app ]]
+                test "$MINI_FAULT" != requirement
+                ;;
+            -d)
+                [[ "$#" = 3 && "$2" = --extract-certificates=rt && "$3" = */zip-roundtrip/Tinycast.app ]]
+                [[ "$PWD" = */rt-certs ]]
+                case "$MINI_FAULT" in
+                    missing-rt0) exit 0 ;;
+                    symlink-rt0) ln -s "$MINI_FIXTURE/leaf" rt0 ;;
+                    wrong-rt0) printf 'different DER leaf\n' > rt0 ;;
+                    *) cp "$MINI_FIXTURE/leaf" rt0 ;;
+                esac
+                ;;
+            *) exit 99 ;;
+        esac
+        ;;
+    verify-signature.sh)
+        [[ "$#" = 1 && "$1" = */zip-roundtrip/Tinycast.app && -d "$1" ]]
+        test "$MINI_FAULT" != signature
+        ;;
+    PlistBuddy)
+        [[ "$#" = 3 && "$1" = -c && "$3" = */zip-roundtrip/Tinycast.app/Contents/Info.plist ]]
+        field="${2#Print :}"
+        if [ "$field" = "$MINI_FAULT" ]; then echo unexpected; exit 0; fi
+        case "$field" in
+            CFBundleIdentifier) echo com.tinycast.app ;;
+            CFBundleShortVersionString) echo "0.17.0-composer.$MINI_BUILD" ;;
+            CFBundleVersion) echo "$MINI_BUILD" ;;
+            TinycastUpdateRepository) echo tehss1/tinycast ;;
+            TinycastUpdatePublicKey) exit 1 ;;
+            *) exit 99 ;;
+        esac
+        ;;
+    lipo)
+        [[ "$#" = 2 && "$1" = -archs && "$2" = */zip-roundtrip/Tinycast.app/Contents/* ]]
+        printf '%s\n' "${2##*/}" >> "$MINI_FIXTURE/archs"
+        if [ "${2##*/}" = "$MINI_FAULT" ]; then echo 'arm64 x86_64'; else echo arm64; fi
+        ;;
+    *) exit 99 ;;
+esac
+STUB
+for command in security xcodebuild diskutil ditto xattr codesign PlistBuddy lipo; do
+    ln -s mini-command "$mini/bin/$command"
+done
+ln -s ../bin/mini-command "$mini/Scripts/verify-signature.sh"
+chmod +x "$mini/bin/forbidden" "$mini/bin/mini-command" "$mini/Scripts/release-metadata.sh"
+export MINI_ROOT="$root"
+
+run_mini_fixture() {
+    local fault="$1" error="$2" build="$3"
+    shift 3
+    rm -rf "$mini/dist"
+    rm -f "$mini/archs"
+    local status=0
+    PATH="$mini/bin:$PATH" MINI_FAULT="$fault" MINI_BUILD="$build" \
+        "$BASH" "$mini/Scripts/release-local.sh" --mini "$@" > "$mini/log" 2>&1 || status=$?
+    if [ -e "$mini/forbidden" ]; then
+        cat "$mini/forbidden" "$mini/log" >&2
+        echo 'Mini invoked a skipped command' >&2
+        exit 1
+    fi
+    if [ -n "$error" ]; then
+        if [ "$status" -eq 0 ] || [ -e "$mini/dist" ] || ! grep -Fq -- "$error" "$mini/log"; then
+            cat "$mini/log" >&2
+            echo "Expected Mini rejection ($fault): $error" >&2
+            exit 1
+        fi
+    elif [ "$status" -ne 0 ]; then
+        cat "$mini/log" >&2
+        exit 1
+    fi
+    test -z "$(find "$mini" -maxdepth 1 -name '.tinycast-release.*' -print)"
+}
+
+mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version 0.17.0 --build-number 43)
+for build in 1 9223372036854775807; do
+    run_mini_fixture pass '' "$build" "${mini_args[@]:0:6}" --build-number "$build"
+    test "$(cat "$mini/archs")" = $'Tinycast\nClipboardTextHelper\nFileIndexHelper\nTinycast Dictation'
+    python3 -I - "$mini/dist" "$build" <<'PYTEST'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+dist = Path(sys.argv[1])
+build = int(sys.argv[2])
+version = f"0.17.0-composer.{build}"
+dmg, zip_file = f"Tinycast-{version}.dmg", f"Tinycast-{version}.zip"
+assert {entry.name for entry in dist.iterdir()} == {dmg, zip_file, "manifest.json"}
+expected = {
+    "commit_sha": os.environ["MINI_COMMIT"],
+    "tree_sha": os.environ["MINI_TREE"],
+    "base_version": "0.17.0",
+    "build_number": build,
+    "full_version": version,
+    "release_tag": f"v{version}",
+    "display_name": "Tinycast",
+    "bundle_id": "com.tinycast.app",
+    "dmg_file": dmg,
+    "zip_file": zip_file,
+    "signing_sha1": os.environ["MINI_SIGNING_SHA1"],
+    "leaf_sha256": os.environ["MINI_LEAF_SHA256"],
+    "designated_req_verified": True,
+}
+for kind, name in (("dmg", dmg), ("zip", zip_file)):
+    data = (dist / name).read_bytes()
+    assert data
+    expected[f"{kind}_size"] = len(data)
+    expected[f"{kind}_sha256"] = hashlib.sha256(data).hexdigest()
+manifest = json.loads((dist / "manifest.json").read_text())
+assert manifest == expected, manifest
+assert all(type(manifest[key]) is type(value) for key, value in expected.items())
+PYTEST
+done
+
+for ((i=0; i<8; i+=2)); do
+    flag="${mini_args[i]}"
+    run_mini_fixture "$flag omitted" "$flag" 43 "${mini_args[@]:0:i}" "${mini_args[@]:i+2}"
+    run_mini_fixture "$flag without value" "Missing value for $flag" 43 "${mini_args[@]:0:i}" "$flag" "${mini_args[@]:i+2}"
+    run_mini_fixture "$flag malformed" "$flag" 43 "${mini_args[@]:0:i+1}" invalid "${mini_args[@]:i+2}"
+done
+for invalid in 0 01 -1 9223372036854775808 100000000000000000000; do
+    run_mini_fixture invalid-build --build-number 43 "${mini_args[@]:0:6}" --build-number "$invalid"
+done
+for type in directory file dangling-link; do
+    case "$type" in
+        directory) mkdir "$mini/.git" ;;
+        file) touch "$mini/.git" ;;
+        dangling-link) ln -s missing "$mini/.git" ;;
+    esac
+    run_mini_fixture "$type" 'without .git' 43 "${mini_args[@]}"
+    rm -rf "$mini/.git"
+done
+for version in 0.18.0 $'0.17.0\n\n'; do
+    printf '%s\n' "$version" > "$mini/Config/composer-base-version"
+    run_mini_fixture mismatched-config 'must contain one line matching --base-version' 43 "${mini_args[@]}"
+done
+rm "$mini/Config/composer-base-version"
+run_mini_fixture missing-config 'Config/composer-base-version must be a regular file' 43 "${mini_args[@]}"
+ln -s "$root/Config/composer-base-version" "$mini/Config/composer-base-version"
+run_mini_fixture symlinked-config 'Config/composer-base-version must be a regular file' 43 "${mini_args[@]}"
+rm "$mini/Config/composer-base-version"
+cp "$root/Config/composer-base-version" "$mini/Config/"
+for variable in TINYCAST_SIGNING_KEYCHAIN TINYCAST_EXPECTED_SIGNING_SHA1 TINYCAST_EXPECTED_LEAF_SHA256 TINYCAST_EXPECTED_DESIGNATED_REQ; do
+    (unset "$variable"; run_mini_fixture missing-env "$variable" 43 "${mini_args[@]}")
+done
+ln -s signing.keychain-db "$mini/linked-keychain"
+touch "$mini/keychain with space"
+for path in "$mini/missing-keychain" "$mini/linked-keychain" "$mini/keychain with space"; do
+    TINYCAST_SIGNING_KEYCHAIN="$path" run_mini_fixture bad-keychain TINYCAST_SIGNING_KEYCHAIN 43 "${mini_args[@]}"
+done
+TINYCAST_EXPECTED_SIGNING_SHA1=0123456789abcdef0123456789abcdef01234567 \
+    run_mini_fixture lowercase-sha1 TINYCAST_EXPECTED_SIGNING_SHA1 43 "${mini_args[@]}"
+TINYCAST_EXPECTED_LEAF_SHA256=wrong \
+    run_mini_fixture invalid-leaf TINYCAST_EXPECTED_LEAF_SHA256 43 "${mini_args[@]}"
+
+while IFS='|' read -r fault error; do
+    run_mini_fixture "$fault" "$error" 43 "${mini_args[@]}"
+done <<'CASES'
+wrong-identity|Expected exactly one valid signing identity
+multi-identity|Expected exactly one valid signing identity
+malformed-cert|Expected exactly one PEM certificate
+wrong-cert|Expected exactly one PEM certificate
+multi-cert|Expected exactly one PEM certificate
+tag|Expected a stable Composer release tag
+name|Unexpected display name
+bundle|Unexpected bundle identifier
+dmg|Unexpected DMG filename
+zip|Unexpected ZIP filename
+extract-failed|Could not extract the ZIP
+missing-app|Missing or invalid extracted app
+symlink-app|Missing or invalid extracted app
+quarantine|The extracted app is quarantined
+requirement|The extracted app failed designated requirement verification
+signature|The extracted app failed signature verification
+missing-rt0|Missing or invalid extracted leaf certificate
+symlink-rt0|Missing or invalid extracted leaf certificate
+wrong-rt0|Extracted leaf SHA-256 mismatch
+CFBundleIdentifier|Extracted app has unexpected CFBundleIdentifier
+CFBundleShortVersionString|Extracted app has unexpected CFBundleShortVersionString
+CFBundleVersion|Extracted app has unexpected CFBundleVersion
+TinycastUpdateRepository|Extracted app has unexpected TinycastUpdateRepository
+TinycastUpdatePublicKey|The extracted app contains TinycastUpdatePublicKey
+Tinycast|Tinycast: expected arm64 alone
+ClipboardTextHelper|ClipboardTextHelper: expected arm64 alone
+FileIndexHelper|FileIndexHelper: expected arm64 alone
+Tinycast Dictation|Tinycast Dictation: expected arm64 alone
+detached-sig|The Mini ZIP has an unexpected detached signature
+extra-dist-file|Unexpected entries in staged dist
+CASES
+echo 'Offline Mini packaging, manifest and rejection fixtures passed.'
