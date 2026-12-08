@@ -288,13 +288,58 @@ PY
 
     step "Checking the Mini signing identity"
     local identities certificate
-    identities="$(security find-identity -v -p codesigning "$keychain")" ||
+    identities="$(security find-identity -p codesigning "$keychain")" ||
         die "Could not discover signing identities in the Mini keychain"
-    awk -v expected="$signing_sha1" '
-        $1 ~ /^[0-9]+\)$/ { identities++; sha = $2 }
-        $2 == "valid" && $3 == "identities" && $4 == "found" { summaries++; valid = $1 }
-        END { exit !(identities == 1 && sha == expected && summaries == 1 && valid == 1) }
-    ' <<< "$identities" || die "Expected exactly one valid signing identity with the configured SHA-1"
+    python3 -I - "$signing_sha1" "$IDENTITY" 3<<< "$identities" <<'PY' ||
+import os
+import re
+import sys
+
+with os.fdopen(3, encoding="utf-8") as source:
+    lines = iter(source.read().splitlines())
+
+identity = re.compile(r'\s*[0-9]+\)\s+([0-9A-F]{40})\s+"([^"]*)"(?P<tail>.*)')
+not_trusted = "(CSSMERR_TP_NOT_TRUSTED)"
+
+def require_header(pattern, skip_blanks=False):
+    for line in lines:
+        if skip_blanks and not line.strip():
+            continue
+        if re.fullmatch(pattern, line):
+            return
+        break
+    sys.exit(1)
+
+def read_section(summary, allowed_tails):
+    found = []
+    for line in lines:
+        count = re.fullmatch(summary, line)
+        if count:
+            return found, int(count[1])
+        match = identity.fullmatch(line)
+        if not match or match["tail"].strip() not in allowed_tails:
+            sys.exit(1)
+        found.append((match[1], match[2], match["tail"].strip()))
+    sys.exit(1)
+
+require_header(r"\s*Policy:\s+Code Signing\s*", skip_blanks=True)
+require_header(r"\s*Matching identities\s*")
+found_matching, identities_count = read_section(r"\s*([0-9]{1,9})\s+identities found\s*", ("", not_trusted))
+require_header(r"\s*Valid identities only\s*", skip_blanks=True)
+valid_rows, valid_count = read_section(r"\s*([0-9]{1,9})\s+valid identities found\s*", ("",))
+if any(line.strip() for line in lines) or identities_count != 1 or len(found_matching) != 1:
+    sys.exit(1)
+
+expected_sha1, expected_identity = sys.argv[1:]
+sha1, label, tail = found_matching[0]
+if (sha1, label) != (expected_sha1, expected_identity):
+    sys.exit(1)
+found_valid = [sha1 for sha1, _, _ in valid_rows]
+if tail == not_trusted:
+    sys.exit(not (valid_count == 0 and found_valid == []))
+sys.exit(not (valid_count == 1 and found_valid == [expected_sha1]))
+PY
+        die "Expected exactly one matching signing identity with consistent trust status"
     certificate="$(security find-certificate -a -c "$IDENTITY" -p "$keychain")" ||
         die "Could not discover certificates in the Mini keychain"
     python3 -I - "$leaf_sha256" 3<<< "$certificate" <<'PY' ||
@@ -439,27 +484,64 @@ PY
 
 main() {
     local arg
+    local seen_dry_run=false seen_release_main=false seen_main_only=false seen_mini=false
+    local seen_commit=false seen_expected_tree=false seen_base_version=false seen_build_number=false
     while [ "$#" -gt 0 ]; do
         arg="$1"
         shift
         case "$arg" in
-            --dry-run) DRY_RUN=true ;;
-            --release-main) RELEASE_MAIN=true ;;
-            --main-only) MAIN_ONLY=true ;;
-            --mini) MINI=true ;;
+            --dry-run)
+                $seen_dry_run && die "Duplicate release option: $arg"
+                seen_dry_run=true ;;
+            --release-main)
+                $seen_release_main && die "Duplicate release option: $arg"
+                seen_release_main=true ;;
+            --main-only)
+                $seen_main_only && die "Duplicate release option: $arg"
+                seen_main_only=true ;;
+            --mini)
+                $seen_mini && die "Duplicate release option: $arg"
+                seen_mini=true ;;
             --commit|--expected-tree|--base-version|--build-number)
                 [ "$#" -gt 0 ] && [[ "$1" != --* ]] || die "Missing value for $arg"
                 case "$arg" in
-                    --commit) COMMIT_SHA="$1" ;;
-                    --expected-tree) EXPECTED_TREE="$1" ;;
-                    --base-version) BASE_VERSION="$1" ;;
-                    --build-number) BUILD_NUMBER="$1" ;;
+                    --commit)
+                        $seen_commit && die "Duplicate release option: $arg"
+                        seen_commit=true
+                        COMMIT_SHA="$1" ;;
+                    --expected-tree)
+                        $seen_expected_tree && die "Duplicate release option: $arg"
+                        seen_expected_tree=true
+                        EXPECTED_TREE="$1" ;;
+                    --base-version)
+                        $seen_base_version && die "Duplicate release option: $arg"
+                        seen_base_version=true
+                        BASE_VERSION="$1" ;;
+                    --build-number)
+                        $seen_build_number && die "Duplicate release option: $arg"
+                        seen_build_number=true
+                        BUILD_NUMBER="$1" ;;
                 esac
                 shift ;;
             *) die "Unknown release option: $arg" ;;
         esac
     done
 
+    if $seen_mini; then
+        if $seen_dry_run || $seen_release_main || $seen_main_only; then
+            die "--mini cannot be combined with --dry-run, --release-main, or --main-only"
+        fi
+    else
+        if $seen_commit || $seen_expected_tree || $seen_base_version || $seen_build_number; then
+            die "--commit, --expected-tree, --base-version, and --build-number require --mini"
+        fi
+        if $seen_main_only && ! $seen_release_main; then die "--main-only requires --release-main"; fi
+    fi
+
+    DRY_RUN="$seen_dry_run"
+    RELEASE_MAIN="$seen_release_main"
+    MAIN_ONLY="$seen_main_only"
+    MINI="$seen_mini"
     cd "$(dirname "$0")/.."
     local repo
     repo="$(pwd -P)"
@@ -468,7 +550,6 @@ main() {
         run_mini_release "$repo"
         return
     fi
-    if $MAIN_ONLY && ! $RELEASE_MAIN; then die "--main-only requires --release-main or --mini"; fi
 
     step "Checking the checkout"
     if [ -n "$(git status --porcelain --untracked-files=no)" ] || [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then

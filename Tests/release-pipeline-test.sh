@@ -568,16 +568,42 @@ case "${0##*/}" in
     security)
         case "$1" in
             find-identity)
-                [[ "$#" = 5 && "$2 $3 $4" = '-v -p codesigning' ]]
-                test "$5" = "$TINYCAST_SIGNING_KEYCHAIN"
+                [[ "$#" = 4 && "$2" = -p && "$3" = codesigning ]]
+                test "$4" = "$TINYCAST_SIGNING_KEYCHAIN"
                 identity="$MINI_SIGNING_SHA1"
-                if [ "$MINI_FAULT" = wrong-identity ]; then identity=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF; fi
-                printf '  1) %s "Tinycast Self-Signed"\n' "$identity"
+                label='Tinycast Self-Signed'
+                tail=''
+                valid_count=1
+                case "$MINI_FAULT" in
+                    wrong-identity) identity=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF ;;
+                    wrong-label) label='Other' ;;
+                    expired-identity) tail=' (CSSMERR_TP_CERT_EXPIRED)'; valid_count=0 ;;
+                    untrusted) tail=' (CSSMERR_TP_NOT_TRUSTED)'; valid_count=0 ;;
+                    untrusted-with-valid) tail=' (CSSMERR_TP_NOT_TRUSTED)' ;;
+                    trusted-without-valid) valid_count=0 ;;
+                esac
+                printf '%s\n' '' 'Policy: Code Signing' '  Matching identities'
+                printf '  1) %s "%s"%s\n' "$identity" "$label" "$tail"
                 if [ "$MINI_FAULT" = multi-identity ]; then
-                    printf '  2) %s "Other"\n     2 valid identities found\n' "$identity"
+                    printf '  2) %s "Other"\n     2 identities found\n' "$identity"
                 else
-                    echo '     1 valid identities found'
+                    echo '     1 identities found'
                 fi
+                printf '\n%s\n' '  Valid identities only'
+                if [ "$valid_count" = 1 ]; then
+                    valid_identity="$identity"
+                    if [ "$MINI_FAULT" = wrong-valid-sha ]; then
+                        valid_identity=FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+                    fi
+                    valid_tail=''
+                    if [ "$MINI_FAULT" = invalid-valid-status ]; then
+                        valid_tail=' (CSSMERR_TP_NOT_TRUSTED)'
+                    fi
+                    printf '  1) %s "%s"%s\n' "$valid_identity" "$label" "$valid_tail"
+                fi
+                if [ "$MINI_FAULT" = truncated-identities ]; then exit 0; fi
+                printf '     %s valid identities found\n\n' "$valid_count"
+                if [ "$MINI_FAULT" = extra-identity-output ]; then echo 'Unexpected line'; fi
                 ;;
             find-certificate)
                 [[ "$#" = 6 && "$2 $3 $4 $5" = '-a -c Tinycast Self-Signed -p' ]]
@@ -690,11 +716,17 @@ export MINI_ROOT="$root"
 run_mini_fixture() {
     local fault="$1" error="$2" build="$3"
     shift 3
+    run_release_fixture "$fault" "$error" "$build" --mini "$@"
+}
+
+run_release_fixture() {
+    local fault="$1" error="$2" build="$3"
+    shift 3
     rm -rf "$mini/dist"
     rm -f "$mini/archs"
     local status=0
     PATH="$mini/bin:$PATH" MINI_FAULT="$fault" MINI_BUILD="$build" \
-        "$BASH" "$mini/Scripts/release-local.sh" --mini "$@" > "$mini/log" 2>&1 || status=$?
+        "$BASH" "$mini/Scripts/release-local.sh" "$@" > "$mini/log" 2>&1 || status=$?
     if [ -e "$mini/forbidden" ]; then
         cat "$mini/forbidden" "$mini/log" >&2
         echo 'Mini invoked a skipped command' >&2
@@ -721,7 +753,9 @@ run_mini_fixture() {
 
 mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version 0.17.0 --build-number 43)
 for build in 1 9223372036854775807; do
-    run_mini_fixture pass '' "$build" "${mini_args[@]:0:6}" --build-number "$build"
+    fault=pass
+    if [ "$build" = 9223372036854775807 ]; then fault=untrusted; fi
+    run_mini_fixture "$fault" '' "$build" "${mini_args[@]:0:6}" --build-number "$build"
     test "$(cat "$mini/archs")" = $'Tinycast\nClipboardTextHelper\nFileIndexHelper\nTinycast Dictation'
     python3 -I - "$mini/dist" "$build" <<'PYTEST'
 import hashlib
@@ -761,16 +795,28 @@ assert all(type(manifest[key]) is type(value) for key, value in expected.items()
 PYTEST
 done
 
+for flag in --dry-run --release-main --main-only --mini; do
+    run_release_fixture "duplicate $flag" "Duplicate release option: $flag" 43 "$flag" "$flag"
+done
+for flag in --dry-run --release-main --main-only; do
+    run_mini_fixture "incompatible $flag" '--mini cannot be combined' 43 "${mini_args[@]}" "$flag"
+done
+run_release_fixture standalone-main-only '--main-only requires --release-main' 43 --main-only
+
 for flag in --commit --expected-tree --base-version --build-number; do
     set --
     for ((i=0; i<${#mini_args[@]}; i+=2)); do
-        if [ "${mini_args[i]}" != "$flag" ]; then
+        if [ "${mini_args[i]}" = "$flag" ]; then
+            value="${mini_args[i+1]}"
+        else
             set -- "$@" "${mini_args[i]}" "${mini_args[i+1]}"
         fi
     done
     run_mini_fixture "$flag omitted" "$flag" 43 "$@"
     run_mini_fixture "$flag without value" "Missing value for $flag" 43 "$@" "$flag"
     run_mini_fixture "$flag malformed" "$flag" 43 "$@" "$flag" invalid
+    run_mini_fixture "duplicate $flag" "Duplicate release option: $flag" 43 "${mini_args[@]}" "$flag" invalid
+    run_release_fixture "non-Mini $flag" 'require --mini' 43 "$flag" "$value"
 done
 for invalid in 0 01 -1 9223372036854775808 100000000000000000000; do
     run_mini_fixture invalid-build --build-number 43 "${mini_args[@]:0:6}" --build-number "$invalid"
@@ -810,8 +856,16 @@ TINYCAST_EXPECTED_LEAF_SHA256=wrong \
 while IFS='|' read -r fault error; do
     run_mini_fixture "$fault" "$error" 43 "${mini_args[@]}"
 done <<'CASES'
-wrong-identity|Expected exactly one valid signing identity
-multi-identity|Expected exactly one valid signing identity
+wrong-identity|Expected exactly one matching signing identity
+wrong-label|Expected exactly one matching signing identity
+expired-identity|Expected exactly one matching signing identity
+untrusted-with-valid|Expected exactly one matching signing identity
+trusted-without-valid|Expected exactly one matching signing identity
+multi-identity|Expected exactly one matching signing identity
+wrong-valid-sha|Expected exactly one matching signing identity
+invalid-valid-status|Expected exactly one matching signing identity
+truncated-identities|Expected exactly one matching signing identity
+extra-identity-output|Expected exactly one matching signing identity
 malformed-cert|Expected exactly one PEM certificate
 wrong-cert|Expected exactly one PEM certificate
 multi-cert|Expected exactly one PEM certificate
