@@ -136,6 +136,10 @@ The in-app updater then reads releases from the repository that built the app. T
 still stamps `abue-ammar/tinycast`, while a fork stamps its own `owner/repository` value. Both paths
 retain bundle, version, architecture, signature and downloaded-repository checks.
 
+Set `Config/composer-base-version` to the upstream release’s base version when merging a new stable tag.
+The server release controller reads that file from the build commit. Match `MARKETING_VERSION` in
+`project.yml` for local builds and regenerate the Xcode project.
+
 Publish a stable fork release using the base version of the official release it includes. The fork
 adds `-composer.<Actions run number>` automatically, so its tag never collides with the official tag
 and every rebuild is newer than the previous customized build. Before the first release, add

@@ -44,7 +44,7 @@ import Foundation
         if holdFetch { await withCheckedContinuation { heldFetches.append($0) } }
         return .body(Data("""
         [{"tag_name":"v1.1.0","prerelease":false,"draft":false,"body":"", "assets":[
-        {"name":"Tinycast-1.1.0.zip","url":"https://api.github.com/assets/1","size":100}]}]
+        {"name":"Tinycast-Universal-1.1.0.zip","url":"https://api.github.com/assets/1","size":100}]}]
         """.utf8))
     }
 

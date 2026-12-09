@@ -522,6 +522,8 @@ mini="$scratch/mini"
 mkdir -p "$mini/bin" "$mini/Scripts" "$mini/Config"
 sed 's|/usr/bin/swift|swift|g' "$root/Scripts/release-local.sh" > "$mini/Scripts/release-local.sh"
 cp "$root/Config/composer-base-version" "$mini/Config/"
+MINI_BASE_VERSION="$(cat "$mini/Config/composer-base-version")"
+export MINI_BASE_VERSION
 printf 'fixture DER leaf\n' > "$mini/leaf"
 : > "$mini/signing.keychain-db"
 export MINI_FIXTURE="$mini"
@@ -552,7 +554,7 @@ set -eu
 [[ "$CHANNEL" = stable && "$GITHUB_REPOSITORY" = tehss1/tinycast ]]
 "$MINI_ROOT/Scripts/release-metadata.sh" "$1"
 case "$MINI_FAULT" in
-    tag) sed 's/^full_version=.*/full_version=0.17.0-beta.43/' "$1" > "$1.changed" ;;
+    tag) sed "s/^full_version=.*/full_version=$MINI_BASE_VERSION-beta.43/" "$1" > "$1.changed" ;;
     dmg|zip) sed "s/^${MINI_FAULT}_file=.*/${MINI_FAULT}_file=bad.${MINI_FAULT}/" "$1" > "$1.changed" ;;
     name) sed 's/^display_name=.*/display_name=Tinycast Beta/' "$1" > "$1.changed" ;;
     bundle) sed 's/^bundle_id=.*/bundle_id=com.tinycast.app.beta/' "$1" > "$1.changed" ;;
@@ -627,7 +629,7 @@ case "${0##*/}" in
         test "$1 $2 $3 $4" = "ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=$MINI_SIGNING_SHA1"
         test "$5" = "OTHER_CODE_SIGN_FLAGS=--timestamp=none --keychain $TINYCAST_SIGNING_KEYCHAIN"
         test "$6 $7 $8" = 'PRODUCT_NAME=Tinycast TINYCAST_BUNDLE_IDENTIFIER=com.tinycast.app TINYCAST_UPDATE_REPOSITORY=tehss1/tinycast'
-        test "$9" = "MARKETING_VERSION=0.17.0-composer.$MINI_BUILD"
+        test "$9" = "MARKETING_VERSION=$MINI_BASE_VERSION-composer.$MINI_BUILD"
         test "${10}" = "CURRENT_PROJECT_VERSION=$MINI_BUILD"
         test "${11}" = build
         mkdir -p "$app"
@@ -691,7 +693,7 @@ case "${0##*/}" in
         if [ "$field" = "$MINI_FAULT" ]; then echo unexpected; exit 0; fi
         case "$field" in
             CFBundleIdentifier) echo com.tinycast.app ;;
-            CFBundleShortVersionString) echo "0.17.0-composer.$MINI_BUILD" ;;
+            CFBundleShortVersionString) echo "$MINI_BASE_VERSION-composer.$MINI_BUILD" ;;
             CFBundleVersion) echo "$MINI_BUILD" ;;
             TinycastUpdateRepository) echo tehss1/tinycast ;;
             TinycastUpdatePublicKey) exit 1 ;;
@@ -751,7 +753,7 @@ run_release_fixture() {
     done
 }
 
-mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version 0.17.0 --build-number 43)
+mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version "$MINI_BASE_VERSION" --build-number 43)
 for build in 1 9223372036854775807; do
     fault=pass
     if [ "$build" = 9223372036854775807 ]; then fault=untrusted; fi
@@ -766,13 +768,14 @@ import sys
 
 dist = Path(sys.argv[1])
 build = int(sys.argv[2])
-version = f"0.17.0-composer.{build}"
+base_version = os.environ["MINI_BASE_VERSION"]
+version = f"{base_version}-composer.{build}"
 dmg, zip_file = f"Tinycast-{version}.dmg", f"Tinycast-{version}.zip"
 assert {entry.name for entry in dist.iterdir()} == {dmg, zip_file, "manifest.json"}
 expected = {
     "commit_sha": os.environ["MINI_COMMIT"],
     "tree_sha": os.environ["MINI_TREE"],
-    "base_version": "0.17.0",
+    "base_version": base_version,
     "build_number": build,
     "full_version": version,
     "release_tag": f"v{version}",
@@ -830,7 +833,7 @@ for type in directory file dangling-link; do
     run_mini_fixture "$type" 'without .git' 43 "${mini_args[@]}"
     rm -rf "$mini/.git"
 done
-for version in 0.18.0 $'0.17.0\n\n'; do
+for version in 0.0.0 "$MINI_BASE_VERSION"$'\n\n'; do
     printf '%s\n' "$version" > "$mini/Config/composer-base-version"
     run_mini_fixture mismatched-config 'must contain one line matching --base-version' 43 "${mini_args[@]}"
 done

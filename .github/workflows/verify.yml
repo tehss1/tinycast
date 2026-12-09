@@ -55,9 +55,9 @@ jobs:
 
       - name: Run test suite
         env:
-          # Draws text into a bitmap, which a hosted runner without a display leaves blank.
+          # The headless runner renders these bitmap fixtures blank.
           TINYCAST_TEST_SKIP: FormInputTests
-          TINYCAST_TEST_JOBS: 2
+          TINYCAST_TEST_DERIVED_DATA: ${{ runner.temp }}/TestDerivedData
           TMPDIR: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
@@ -83,5 +83,4 @@ jobs:
         with:
           name: validation-evidence
           path: |
-            ${{ runner.temp }}/tinycast-harness/*.log
             ${{ runner.temp }}/debug-build.log

@@ -45,8 +45,9 @@ system-wide chord, and HIToolbox's TIS APIs remain the public input-source mecha
 | `Tinycast/Windows/`      | the non-palette AppKit surfaces: `Dialog/`, `HUD/`, `About/`, `AppWindowController`     |
 | `Tinycast/Features/`     | one folder per feature; larger ones split `Model/` `Service/` `UI/` `Settings/`         |
 | `Tinycast/Migrations/`   | one-shot repairs of state an older release left behind, each deleted after one release  |
-| `Tests/`                 | the standalone harnesses: one Swift file each, no XCTest target                         |
-| `Scripts/`               | every executable script: test runner, data generators, packaging, linting, editor setup |
+| `Tests/TinycastTests/`   | Swift Testing suites mirroring `Tinycast/`                                             |
+| `Tests/`                 | standalone Composer, Keychain, updater and release fixtures                           |
+| `Scripts/`               | every executable script: data generators, packaging, linting, editor setup              |
 
 | Read it before you                                         | Doc                                                          |
 | ---------------------------------------------------------- | ------------------------------------------------------------ |
@@ -73,8 +74,8 @@ feature's doc, under its own `## Invariants`.
   pane writes outside `UserDefaults` is a `SharedDomain`, or the main app writes its stale copy back.
   See [architecture.md](docs/architecture.md#processes).
 - **A file under `Features/*/Model/` may not import AppKit or SwiftUI**, and takes every environment
-  fact (clock, filesystem, home directory, rates) as an injected parameter. The harnesses compile the
-  shipped sources, so this is enforced by compilation rather than convention.
+  fact (clock, filesystem, home directory, rates) as an injected parameter. `./Scripts/lint.sh` fails
+  on such an import, and the injected environment is what lets a suite test the file deterministically.
 - **Swift 6 language mode: data-race violations are hard errors.** `@MainActor` is the default,
   model values shared across isolation boundaries are `Sendable`, and exclusive ownership transfer
   uses `sending`. Heavy or IO-bound work goes off-main. Prefer `@concurrent` async functions when work
@@ -147,6 +148,8 @@ feature's doc, under its own `## Invariants`.
 - **Debug builds are their own channel** — `Tinycast Dev.app` / `com.tinycast.app.dev` — so a
   local run never shares prefs, caches, TCC grants or the login item with an installed copy. Anything
   newly persisted must stay keyed by `Bundle.main.bundleIdentifier`.
+- **Write Swift Testing suites** in the Debug-hosted `TinycastTests` target. Use scratch preference
+  domains, pasteboards and storage paths. See [testing.md](docs/testing.md#writing-a-suite).
 - **XcodeGen owns the project.** `Tinycast.xcodeproj` is committed but generated from `project.yml`;
   after editing it, run `xcodegen generate` and commit both. No SwiftPM, and never `Bundle.module`.
 
@@ -154,10 +157,10 @@ feature's doc, under its own `## Invariants`.
 
 Each item is explained in [testing.md](docs/testing.md#definition-of-done).
 
-- `./Scripts/run-tests.sh` passes.
+- `./Scripts/run-tests.sh` passes the Swift Testing suites and the fork’s standalone checks.
+- `./Tests/release-pipeline-test.sh` passes after changes to packaging or release metadata.
 - The Debug build compiles with **no new warnings**.
-- `./Scripts/lint.sh` is clean.
-- `grep -rln 'import AppKit\|import SwiftUI\|import Cocoa' Tinycast/Features/*/Model/` returns nothing.
+- `./Scripts/lint.sh` is clean, which includes the `Model/` purity check and the test-shape check.
 - Any doc your change made wrong is fixed in the same commit.
 
 The fork retains `com.tinycast.app` (and `.beta` / `.dev`), including helper, Keychain and URL-scheme
