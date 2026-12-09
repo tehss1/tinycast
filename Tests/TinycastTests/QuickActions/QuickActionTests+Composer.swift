@@ -707,6 +707,7 @@ extension QuickActionTests {
             .appendingPathComponent("RewriteHistoryTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
 
+        let historyKey = SymmetricKey(size: .bits256)
         let firstDate = Date(timeIntervalSince1970: 1_000_000)
         var clock = firstDate
         let store = RewriteHistoryStore(directory: directory, key: { historyKey }, now: { clock })
@@ -833,6 +834,7 @@ extension QuickActionTests {
             .appendingPathComponent("RewriteResumeTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
 
+        let historyKey = SymmetricKey(size: .bits256)
         let context = QuickActionContext(
             recipient: "Christina", subject: "Re: Conference room",
             recentThread: "From: Christina\nThat would be great, thanks so much!")
@@ -968,6 +970,7 @@ extension QuickActionTests {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("RewriteEarlierIdentityTests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
+        let historyKey = SymmetricKey(size: .bits256)
         let context = QuickActionContext(
             recipient: "Client <client@example.com>", subject: "Scheduling",
             recentThread: "From: Client\nCould Tuesday work?")
