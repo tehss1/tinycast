@@ -55,8 +55,8 @@ selectable Markdown renderer with AI Chat.
   `AIStreamEvent.outputLimitReached` fails the run with "The reply hit the model's length limit",
   so part of a long selection can never overwrite all of it. Only a selection-sized budget adds
   "Select less text"; the others ask for a shorter reply.
-- **`Model/` stays Foundation-only.** `QuickActionTests` compiles that folder standalone, which is
-  what keeps `FoundationModels`, `Translation` and `NaturalLanguage` in `Service/` and `UI/`.
+- **`Model/` stays Foundation-only.** `FoundationModels`, `Translation` and `NaturalLanguage` live in
+  `Service/` and `UI/`.
 - **Quick Actions route themselves.** `quickActionModel` is a second routing decision, defaulting to
   Apple Intelligence and falling back to chat's model. A shortcut pressed all day should not bill an
   API every time, and that is not a choice chat's default can make on its behalf.
@@ -298,7 +298,7 @@ prompt, because importing them would change results without the reader seeing th
 
 `CustomQuickAction` is `id`, `name`, `iconSymbol`, `instructions`, `previewsResult`, `createdAt`.
 `CustomQuickActionStore` keeps them as JSON in Application Support, ordered by `createdAt`, under an
-injected directory so the harness gets a throwaway one. Name and instructions must be non-empty;
+injected directory so `QuickActionTests` gets a throwaway one. Name and instructions must be non-empty;
 nothing else is rejected, including a name a shipped action already uses.
 
 **Replace / Preview rides the record.** `QuickActionSettings` keys on `BuiltInQuickAction`, which
@@ -770,7 +770,7 @@ providers.
   the text unchanged rather than calling the pair unsupported.
 - Revoke Accessibility while enabled: a shortcut press shows the system prompt and a dialog that
   opens Accessibility settings, instead of failing silently.
-- Harnesses: `QuickActionTests` (action metadata, prompt boundaries, Outlook context trimming,
+- Tests: `QuickActionTests` (action metadata, prompt boundaries, Outlook context trimming,
   seven-day Composer history, preview choices, routes and their repair),
   `composer-test` (replacement boundaries, manual edits, failures, interrupted requests, which
   conversations reopen, resumed delivery targets, scoped history matching, separate replies to one
