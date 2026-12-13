@@ -109,6 +109,14 @@ if [ "$command $1" = 'git ls-remote' ]; then key="$key $3"; fi
 if [ "$command $1" = 'git fetch' ] && [[ "$*" = *automation/upstream-sync* ]]; then key='git fetch cleanup'; fi
 if [ "$command $1" = 'git push' ] && [[ "$*" = *--delete* ]]; then key='git push delete'; fi
 printf '%s\n' "$key" >> "$FIXTURE/calls"
+if [ "$TARGET" = 'swift -e' ] && [ "$MODE" = hang ]; then
+    case "$key" in
+        'gh release create'|'git merge')
+            perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
+                -e 'printf "%.6f\n", clock_gettime(CLOCK_MONOTONIC)' >> "$FIXTURE/notify-timing"
+            ;;
+    esac
+fi
 if [ "$key" = "swift -e" ] && [ "${NOTIFY_FAILURE:-0}" = 1 ]; then exit 1; fi
 if [ "$key" = "$TARGET" ]; then
     count=0
@@ -478,8 +486,7 @@ echo "Release notification fixtures passed."
 # Exercise the complete post-publication path, including warn-and-continue cleanup.
 export NOTIFY_RUNNING=0
 for mode in once always hang; do
-    rm -f "$fixture/count" "$fixture/calls" "$fixture/pids"
-    started=$SECONDS
+    rm -f "$fixture/count" "$fixture/calls" "$fixture/pids" "$fixture/notify-timing"
     PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET='swift -e' MODE="$mode" \
         DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
         TINYCAST_NETWORK_TIMEOUT=1 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
@@ -488,14 +495,18 @@ for mode in once always hang; do
     grep -q 'Warning: updater notification failed' "$fixture/log"
     grep -q '✓ Released:' "$fixture/log"
     if grep -q 'Network retry:' "$fixture/log"; then exit 1; fi
-    python3 - "$fixture/calls" <<'PYTEST'
+    python3 - "$fixture/calls" "$mode" <<'PYTEST'
 from pathlib import Path
 import sys
-calls = Path(sys.argv[1]).read_text().splitlines()
+calls_path = Path(sys.argv[1])
+calls = calls_path.read_text().splitlines()
 assert calls.index('gh release create') < calls.index('swift -e') < calls.index('gh release view')
+if sys.argv[2] == 'hang':
+    published, cleanup = map(float, calls_path.with_name('notify-timing').read_text().splitlines())
+    elapsed = cleanup - published
+    assert 0 <= elapsed < 16, f"Updater notification delayed release cleanup by {elapsed:.2f}s"
 PYTEST
     if [ "$mode" = hang ]; then
-        test "$((SECONDS - started))" -lt 16
         while read -r pid; do
             if kill -0 "$pid" 2>/dev/null; then echo "Notification child survived: $pid"; exit 1; fi
         done < "$fixture/pids"
@@ -522,6 +533,8 @@ mini="$scratch/mini"
 mkdir -p "$mini/bin" "$mini/Scripts" "$mini/Config"
 sed 's|/usr/bin/swift|swift|g' "$root/Scripts/release-local.sh" > "$mini/Scripts/release-local.sh"
 cp "$root/Config/composer-base-version" "$mini/Config/"
+MINI_BASE_VERSION="$(cat "$mini/Config/composer-base-version")"
+export MINI_BASE_VERSION
 printf 'fixture DER leaf\n' > "$mini/leaf"
 : > "$mini/signing.keychain-db"
 export MINI_FIXTURE="$mini"
@@ -552,7 +565,7 @@ set -eu
 [[ "$CHANNEL" = stable && "$GITHUB_REPOSITORY" = tehss1/tinycast ]]
 "$MINI_ROOT/Scripts/release-metadata.sh" "$1"
 case "$MINI_FAULT" in
-    tag) sed 's/^full_version=.*/full_version=0.17.0-beta.43/' "$1" > "$1.changed" ;;
+    tag) sed "s/^full_version=.*/full_version=$MINI_BASE_VERSION-beta.43/" "$1" > "$1.changed" ;;
     dmg|zip) sed "s/^${MINI_FAULT}_file=.*/${MINI_FAULT}_file=bad.${MINI_FAULT}/" "$1" > "$1.changed" ;;
     name) sed 's/^display_name=.*/display_name=Tinycast Beta/' "$1" > "$1.changed" ;;
     bundle) sed 's/^bundle_id=.*/bundle_id=com.tinycast.app.beta/' "$1" > "$1.changed" ;;
@@ -627,7 +640,7 @@ case "${0##*/}" in
         test "$1 $2 $3 $4" = "ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=$MINI_SIGNING_SHA1"
         test "$5" = "OTHER_CODE_SIGN_FLAGS=--timestamp=none --keychain $TINYCAST_SIGNING_KEYCHAIN"
         test "$6 $7 $8" = 'PRODUCT_NAME=Tinycast TINYCAST_BUNDLE_IDENTIFIER=com.tinycast.app TINYCAST_UPDATE_REPOSITORY=tehss1/tinycast'
-        test "$9" = "MARKETING_VERSION=0.17.0-composer.$MINI_BUILD"
+        test "$9" = "MARKETING_VERSION=$MINI_BASE_VERSION-composer.$MINI_BUILD"
         test "${10}" = "CURRENT_PROJECT_VERSION=$MINI_BUILD"
         test "${11}" = build
         mkdir -p "$app"
@@ -691,7 +704,7 @@ case "${0##*/}" in
         if [ "$field" = "$MINI_FAULT" ]; then echo unexpected; exit 0; fi
         case "$field" in
             CFBundleIdentifier) echo com.tinycast.app ;;
-            CFBundleShortVersionString) echo "0.17.0-composer.$MINI_BUILD" ;;
+            CFBundleShortVersionString) echo "$MINI_BASE_VERSION-composer.$MINI_BUILD" ;;
             CFBundleVersion) echo "$MINI_BUILD" ;;
             TinycastUpdateRepository) echo tehss1/tinycast ;;
             TinycastUpdatePublicKey) exit 1 ;;
@@ -751,7 +764,7 @@ run_release_fixture() {
     done
 }
 
-mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version 0.17.0 --build-number 43)
+mini_args=(--commit "$MINI_COMMIT" --expected-tree "$MINI_TREE" --base-version "$MINI_BASE_VERSION" --build-number 43)
 for build in 1 9223372036854775807; do
     fault=pass
     if [ "$build" = 9223372036854775807 ]; then fault=untrusted; fi
@@ -766,13 +779,14 @@ import sys
 
 dist = Path(sys.argv[1])
 build = int(sys.argv[2])
-version = f"0.17.0-composer.{build}"
+base_version = os.environ["MINI_BASE_VERSION"]
+version = f"{base_version}-composer.{build}"
 dmg, zip_file = f"Tinycast-{version}.dmg", f"Tinycast-{version}.zip"
 assert {entry.name for entry in dist.iterdir()} == {dmg, zip_file, "manifest.json"}
 expected = {
     "commit_sha": os.environ["MINI_COMMIT"],
     "tree_sha": os.environ["MINI_TREE"],
-    "base_version": "0.17.0",
+    "base_version": base_version,
     "build_number": build,
     "full_version": version,
     "release_tag": f"v{version}",
@@ -830,7 +844,7 @@ for type in directory file dangling-link; do
     run_mini_fixture "$type" 'without .git' 43 "${mini_args[@]}"
     rm -rf "$mini/.git"
 done
-for version in 0.18.0 $'0.17.0\n\n'; do
+for version in 0.0.0 "$MINI_BASE_VERSION"$'\n\n'; do
     printf '%s\n' "$version" > "$mini/Config/composer-base-version"
     run_mini_fixture mismatched-config 'must contain one line matching --base-version' 43 "${mini_args[@]}"
 done
