@@ -109,6 +109,14 @@ if [ "$command $1" = 'git ls-remote' ]; then key="$key $3"; fi
 if [ "$command $1" = 'git fetch' ] && [[ "$*" = *automation/upstream-sync* ]]; then key='git fetch cleanup'; fi
 if [ "$command $1" = 'git push' ] && [[ "$*" = *--delete* ]]; then key='git push delete'; fi
 printf '%s\n' "$key" >> "$FIXTURE/calls"
+if [ "$TARGET" = 'swift -e' ] && [ "$MODE" = hang ]; then
+    case "$key" in
+        'gh release create'|'git merge')
+            perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
+                -e 'printf "%.6f\n", clock_gettime(CLOCK_MONOTONIC)' >> "$FIXTURE/notify-timing"
+            ;;
+    esac
+fi
 if [ "$key" = "swift -e" ] && [ "${NOTIFY_FAILURE:-0}" = 1 ]; then exit 1; fi
 if [ "$key" = "$TARGET" ]; then
     count=0
@@ -478,8 +486,7 @@ echo "Release notification fixtures passed."
 # Exercise the complete post-publication path, including warn-and-continue cleanup.
 export NOTIFY_RUNNING=0
 for mode in once always hang; do
-    rm -f "$fixture/count" "$fixture/calls" "$fixture/pids"
-    started=$SECONDS
+    rm -f "$fixture/count" "$fixture/calls" "$fixture/pids" "$fixture/notify-timing"
     PATH="$fixture/bin:$PATH" FIXTURE="$fixture" TARGET='swift -e' MODE="$mode" \
         DEVELOPER_DIR="$NETWORK_DEVELOPER_DIR" \
         TINYCAST_NETWORK_TIMEOUT=1 TINYCAST_NETWORK_RETRY_DELAYS='0 0' \
@@ -488,14 +495,18 @@ for mode in once always hang; do
     grep -q 'Warning: updater notification failed' "$fixture/log"
     grep -q '✓ Released:' "$fixture/log"
     if grep -q 'Network retry:' "$fixture/log"; then exit 1; fi
-    python3 - "$fixture/calls" <<'PYTEST'
+    python3 - "$fixture/calls" "$mode" <<'PYTEST'
 from pathlib import Path
 import sys
-calls = Path(sys.argv[1]).read_text().splitlines()
+calls_path = Path(sys.argv[1])
+calls = calls_path.read_text().splitlines()
 assert calls.index('gh release create') < calls.index('swift -e') < calls.index('gh release view')
+if sys.argv[2] == 'hang':
+    published, cleanup = map(float, calls_path.with_name('notify-timing').read_text().splitlines())
+    elapsed = cleanup - published
+    assert 0 <= elapsed < 16, f"Updater notification delayed release cleanup by {elapsed:.2f}s"
 PYTEST
     if [ "$mode" = hang ]; then
-        test "$((SECONDS - started))" -lt 16
         while read -r pid; do
             if kill -0 "$pid" 2>/dev/null; then echo "Notification child survived: $pid"; exit 1; fi
         done < "$fixture/pids"
