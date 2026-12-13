@@ -72,6 +72,9 @@ private extension EditorFixture {
     }
 
     func click(_ point: CGPoint) throws {
+        let screen = try #require(NSScreen.screens.first)
+        // AppKit rebases the queued mouse-up by the window's top-left screen offset.
+        window.setFrameTopLeftPoint(CGPoint(x: screen.frame.minX, y: screen.frame.maxY))
         let location = text.convert(point, to: nil)
         let timestamp = ProcessInfo.processInfo.systemUptime
         let down = try #require(
