@@ -42,8 +42,9 @@ architecture-aware selection keep choosing it.
 
 Three things a release must keep true, or the updater skips it:
 
-- **It carries a `.zip` asset this Mac can run.** A DMG-only release is not installable and is not
-  offered, and an Intel build is offered nothing rather than a thin arm64 zip.
+- **It carries the archive for this version and architecture.** Apple silicon prefers
+  `Tinycast-<version>.zip` and can install `Tinycast-Universal-<version>.zip`. Intel requires the
+  universal archive.
 - **The tag parses as `vMAJOR.MINOR.PATCH`, `vMAJOR.MINOR.PATCH-beta.N`, or
   `vMAJOR.MINOR.PATCH-composer.N`,** and agrees with the `prerelease` flag. Composer versions are
   stable customized releases. A tag of any other shape is treated as mis-published and skipped.

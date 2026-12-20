@@ -126,12 +126,12 @@ feature's doc, under its own `## Invariants`.
 
 - **User-facing text is localized through `Localizable.xcstrings`**: SwiftUI literals as they are,
   `String(localized:)` wherever text travels as a `String`, one literal per sentence. Run
-  `./Scripts/sync-strings.sh` after changing any, and translate all eight languages in the same change.
-  See [standards.md](docs/standards.md#localization).
-- **Every symbol icon comes from the icon pack.** Settings tabs, system actions and built-in commands
-  pair an SF Symbol with an `IconTint` in their catalog; a user-made item keeps its symbol and takes its
-  feature tab's tint. All draw as `IconTile`. To add one, follow
-  [ui.md#adding-an-icon](docs/ui.md#adding-an-icon).
+  `./Scripts/sync-strings.sh` once after batching source text edits, then translate all eight languages.
+  Lint checks the finished catalog. See [development.md](docs/development.md#localization).
+- **Match symbol icons to the surface.** Settings, the main launcher list and widgets use `IconTile`.
+  System actions and built-in commands pair an SF Symbol with an `IconTint` in their catalog.
+  A user-made item keeps its symbol and takes its feature tab's tint. Dedicated feature lists use
+  `ResultRowSymbol` for the plain Clipboard History style. See [ui.md#icon-pack](docs/ui.md#icon-pack).
 - **A new preference also gets a `SettingsFileKey`** and its binding in `SettingsFileSchema`, so the
   opt-in `settings.json` mirror carries it; the exhaustive switch fails the build until it is bound.
   See [settings-file.md](docs/features/settings-file.md).
@@ -155,13 +155,15 @@ feature's doc, under its own `## Invariants`.
 
 ## Before you finish
 
-Each item is explained in [testing.md](docs/testing.md#definition-of-done).
+Follow the [definition of done](docs/testing.md#definition-of-done) for the files you changed.
 
-- `./Scripts/run-tests.sh` passes the Swift Testing suites and the fork’s standalone checks.
-- `./Tests/release-pipeline-test.sh` passes after changes to packaging or release metadata.
-- The Debug build compiles with **no new warnings**.
-- `./Scripts/lint.sh` is clean, which includes the `Model/` purity check and the test-shape check.
-- Any doc your change made wrong is fixed in the same commit.
+- Run `./Scripts/run-tests.sh` for the Swift Testing suites and fork standalone checks.
+  The test action builds Debug. Check its output for **no new warnings**.
+- Run `./Tests/release-pipeline-test.sh` after changes to packaging or release metadata.
+- Run `./Scripts/lint.sh` for lint, `Model/` purity and test-shape checks.
+- Keep `build/DerivedData` for normal builds. Use `test-without-building` only with matching test
+  products. Reuse passing results when the inputs are unchanged.
+- Check documentation and tooling changes directly. Fix any docs made inaccurate in the same commit.
 
 The fork retains `com.tinycast.app` (and `.beta` / `.dev`), including helper, Keychain and URL-scheme
 identities. It ships no bundle identifier handoff or migration; see [migrations.md](docs/migrations.md).

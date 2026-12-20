@@ -1,16 +1,20 @@
 import AppKit
+import ApplicationServices
 import Synchronization
 
 @MainActor
 enum Permissions {
-    static func ensureAccessibility() -> Bool { false }
+    static let appControlName = "Accessibility"
 }
 
 @MainActor
 enum AccessibilityText {
-    enum Read: Equatable { case text(String), empty, unavailable }
-    static func read(in app: NSRunningApplication) -> Read { .unavailable }
-    static func hasInsertionPoint(in app: NSRunningApplication) -> Bool { false }
+    enum Selection: Equatable { case text(String), denied, secure, noFocusedElement, empty }
+    enum Refusal: Error { case denied, secure }
+
+    static func read(in app: NSRunningApplication, prompt: Bool) -> Selection { .noFocusedElement }
+    static func focusedElement(in app: NSRunningApplication) throws(Refusal) -> AXUIElement? { nil }
+    static func selectedRange(of element: AXUIElement) throws(Refusal) -> NSRange? { nil }
 }
 
 @MainActor

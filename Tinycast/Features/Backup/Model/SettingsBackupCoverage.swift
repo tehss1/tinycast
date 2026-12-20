@@ -13,6 +13,7 @@ enum SettingsBackupCoverage {
         "hyperKeySecureInputCompatibility": .hyperKeySecureInputCompatibility,
         "showInMenuBar": .showInMenuBar,
         "automaticallyCheckForUpdates": .automaticallyCheckForUpdates,
+        "emojiEnabled": .emojiEnabled,
         "emojiSkinTone": .emojiSkinTone,
         "emojiGridColumns": .emojiGridColumns,
         "popToRootSeconds": .popToRootTimeout,
@@ -22,6 +23,7 @@ enum SettingsBackupCoverage {
         "calcNumberStyle": .calcNumberStyle,
         "interfaceSize": .interfaceSize,
         "compactMode": .compactMode,
+        "widgetLayout": .widgetLayout,
         "compactBarCommands": .compactBarCommands,
         "searchScopes": .searchScopes,
         "launcherShowsSuggestions": .launcherShowsSuggestions,
@@ -206,6 +208,8 @@ enum SettingsBackupCoverage {
             + "anyone chose in Settings, like the palette's position.",
         AppSettingsKey.snippetsFolder.rawValue:
             "Names a folder on this Mac; the one a backup lands on may not have it.",
+        AppSettingsKey.weatherPlace.rawValue: "A city sent to the weather service is chosen locally.",
+        AppSettingsKey.widgetFlight.rawValue: "The flight number is chosen on each Mac.",
         AppSettingsKey.notesFolder.rawValue:
             "Names a folder on this Mac; the one a backup lands on may not have it.",
         AppSettingsKey.settingsFileEnabled.rawValue:

@@ -20,7 +20,7 @@ enum OutlookComposeContextReader {
     }
 
     static func read(in app: NSRunningApplication?, includesContext: Bool = true) -> Capture? {
-        guard let app, isOutlook(app) else { return nil }
+        guard let app, isOutlook(app), Permissions.canControl(app) else { return nil }
         let started = ContinuousClock.now
         var access = Access(deadline: started + QuickActionContext.OutlookCaptureBudget.total)
         let application = AXUIElementCreateApplication(app.processIdentifier)

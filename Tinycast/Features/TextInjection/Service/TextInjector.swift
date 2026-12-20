@@ -160,7 +160,9 @@ final class TextInjector {
 
     func prepareInteractiveExpansion(target: InjectionTarget?) -> Bool {
         if let editor = target?.ownEditor { return editor.isEditable }
-        guard targetAcceptsInjection(target?.externalApp), Permissions.ensureAccessibility() else {
+        guard let app = target?.externalApp, targetAcceptsInjection(app),
+            Permissions.canControl(app, prompt: true)
+        else {
             target?.restoreFocus()
             return false
         }
@@ -197,25 +199,17 @@ final class TextInjector {
     }
 
     /// A hotkey's target comes from `frontmostApplication`, which can be Tinycast itself.
-    private func targetAcceptsInjection(_ targetApp: NSRunningApplication?) -> Bool {
-        guard let targetApp,
-            !targetApp.isTerminated,
-            targetApp.bundleIdentifier != Bundle.main.bundleIdentifier,
-            !IsSecureEventInputEnabled()
-        else { return false }
-        return true
+    private func targetAcceptsInjection(_ targetApp: NSRunningApplication) -> Bool {
+        !targetApp.isTerminated && targetApp.bundleIdentifier != Bundle.main.bundleIdentifier
+            && !IsSecureEventInputEnabled()
     }
 
     private func automaticExpansionIsAllowed(
         generation: AutomaticGeneration,
-        targetApp: NSRunningApplication?
+        targetApp: NSRunningApplication
     ) -> Bool {
-        guard generation == automaticGeneration,
-            settings.snippetsEnabled,
-            Permissions.isAccessibilityTrusted(),
-            targetAcceptsInjection(targetApp)
-        else { return false }
-        return true
+        generation == automaticGeneration && settings.snippetsEnabled
+            && targetAcceptsInjection(targetApp) && Permissions.canControl(targetApp)
     }
 
     /// In process there is nothing to grant, activate or post: our own view is the whole contract.
@@ -233,17 +227,32 @@ final class TextInjector {
         }
     }
 
+    struct Expansion {
+        let context: SnippetTemplateEngine.ExpansionContext
+        let copySource: NSRunningApplication?
+        let selectionDenied: Bool
+    }
+
     func captureExpansionContext(
         target: InjectionTarget?,
         clipboardHistory: [String]
-    ) -> SnippetTemplateEngine.ExpansionContext {
-        SnippetTemplateEngine.ExpansionContext(
+    ) -> Expansion {
+        let selection: AccessibilityText.Selection
+        switch target {
+        case .ownEditor(let editor): selection = .text(editor.injectableSelection)
+        case .external(let app): selection = AccessibilityText.read(in: app)
+        case nil: selection = .noFocusedElement
+        }
+        let context = SnippetTemplateEngine.ExpansionContext(
             clipboardHistory: clipboardHistory,
-            selection: selection(in: target),
+            selection: selection.text ?? "",
             now: Date(),
             calendar: Calendar.current,
             locale: Locale.current,
             timeZone: .current)
+        return Expansion(
+            context: context, copySource: selection.allowsCopy ? target?.externalApp : nil,
+            selectionDenied: selection == .denied)
     }
 
     /// The caller must know there *is* a selection: a zero-length one inserts at the caret instead.
@@ -272,12 +281,15 @@ final class TextInjector {
             guard let self else { onFailed(); return }
             let completion = DeliveryCompletion(onDelivered: onDelivered, onFailed: onFailed)
             defer { completion.settle() }
+            guard let targetApp, targetAcceptsInjection(targetApp),
+                Permissions.canControl(targetApp, prompt: true)
+            else { return }
             let item: NSPasteboardItem
             do { item = try await makeItem() } catch { return }
             guard !Task.isCancelled, finishPendingPasteboardOwnership(),
                 await activateAndWaitForTarget(targetApp, automaticGeneration: nil),
-                deliveryIsAllowed(automaticGeneration: nil, targetApp: targetApp,
-                    promptForInteractiveAccessibility: true), prepareTarget()
+                deliveryIsAllowed(automaticGeneration: nil, targetApp: targetApp),
+                prepareTarget()
             else { return }
             clipboardManager.prepareForTinycastPasteboardMutation()
             guard let lease = TemporaryPasteboardLease.begin(item: item, pasteboard: NSPasteboard.general,
@@ -288,11 +300,19 @@ final class TextInjector {
             activePasteboardLease = lease
             defer { finish(lease) }
             guard await wait(for: .milliseconds(80)), lease.isOwned,
-                deliveryIsAllowed(automaticGeneration: nil, targetApp: targetApp,
-                    promptForInteractiveAccessibility: false), prepareTarget()
+                deliveryIsAllowed(automaticGeneration: nil, targetApp: targetApp),
+                prepareTarget()
             else { return }
-            let previousState = accessibilityTextState(in: targetApp)
-            Paster.postCommandV(toPid: targetApp?.processIdentifier)
+            let previousState: AccessibilityTextState?
+            do {
+                previousState = try accessibilityTextState(in: targetApp)
+            } catch {
+                return
+            }
+            guard lease.isOwned,
+                deliveryIsAllowed(automaticGeneration: nil, targetApp: targetApp),
+                Paster.postCommandV(toPid: targetApp.processIdentifier)
+            else { return }
             let confirmed = await waitForPasteConfirmation(previousState: previousState,
                 pasteboardLease: lease, targetApp: targetApp, automaticGeneration: nil)
             _ = await wait(for: .seconds(1))
@@ -301,52 +321,51 @@ final class TextInjector {
     }
 
     /// A `changeCount` that never moves means nothing was selected, not that the old clipboard won.
-    func copySelection(from targetApp: NSRunningApplication?) async -> String? {
+    func copySelection(from targetApp: NSRunningApplication) async -> String? {
         await deliveryQueue.drain()
-        guard finishPendingPasteboardOwnership(),
-            await activateAndWaitForTarget(targetApp, automaticGeneration: nil),
-            deliveryIsAllowed(
-                automaticGeneration: nil, targetApp: targetApp,
-                promptForInteractiveAccessibility: true)
+        guard !Task.isCancelled, finishPendingPasteboardOwnership(),
+            await activateAndWaitForTarget(targetApp, automaticGeneration: nil)
         else { return nil }
-        return await borrowSelection(on: NSPasteboard.general) {
-            Paster.postCommandC(toPid: targetApp?.processIdentifier)
+        return await borrowSelection(
+            on: NSPasteboard.general,
+            isValid: { self.deliveryIsAllowed(automaticGeneration: nil, targetApp: targetApp) }
+        ) {
+            Paster.postCommandC(toPid: targetApp.processIdentifier)
         }
     }
 
     func borrowSelection(
-        on pasteboard: any PasteboardAccess, requestCopy: () -> Void
+        on pasteboard: any PasteboardAccess, isValid: () -> Bool = { true }, requestCopy: () -> Bool
     ) async -> String? {
         // A second borrow would snapshot the first's copy and read its restore as a selection.
-        guard !isBorrowingCopy, let original = PasteboardSnapshot(pasteboard: pasteboard) else {
-            return nil
-        }
+        guard !isBorrowingCopy, !Task.isCancelled, isValid(),
+            let original = PasteboardSnapshot(pasteboard: pasteboard)
+        else { return nil }
         isBorrowingCopy = true
         clipboardManager.pauseCapture()
         defer {
-            restore(original, to: pasteboard)
             clipboardManager.resumeCapture()
             isBorrowingCopy = false
         }
 
-        requestCopy()
+        guard isValid(), pasteboard.changeCount == original.changeCount, requestCopy() else { return nil }
         for _ in 0..<Self.copyPollAttempts {
             guard await wait(for: Self.copyPollInterval) else { return nil }
-            guard pasteboard.changeCount != original.changeCount else { continue }
-            guard let copied = PasteboardSnapshot(pasteboard: pasteboard),
-                let data = copied.firstStringData
+            let count = pasteboard.changeCount
+            guard count != original.changeCount else { continue }
+            // Multiple owners since ⌘C make both the selection and the restore ambiguous.
+            guard count == original.changeCount &+ 1, isValid() else { return nil }
+            let text = pasteboard.pasteboardItems?.first?.string(forType: .string)
+            guard let items = original.pasteboardItems(), !Task.isCancelled, isValid(),
+                pasteboard.changeCount == count
             else { return nil }
-            return String(bytes: data, encoding: .utf8)
+            pasteboard.clearContents()
+            guard items.isEmpty || pasteboard.writeObjects(items) else { return nil }
+            clipboardManager.synchronizeAfterTinycastPasteboardMutation(
+                changeCount: pasteboard.changeCount)
+            return text
         }
         return nil
-    }
-
-    private func restore(_ snapshot: PasteboardSnapshot, to pasteboard: any PasteboardAccess) {
-        guard let items = snapshot.pasteboardItems() else { return }
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects(items) else { return }
-        clipboardManager.synchronizeAfterTinycastPasteboardMutation(
-            changeCount: pasteboard.changeCount)
     }
 
     private var isBorrowingCopy = false
@@ -367,7 +386,6 @@ final class TextInjector {
         onFailed: @escaping @MainActor () -> Void = {}
     ) {
         let targetApp = target?.externalApp
-        activate(targetApp)
         if let automaticGeneration {
             guard expansionIsAllowed(generation: automaticGeneration, target: target) else { return }
         } else {
@@ -392,6 +410,7 @@ final class TextInjector {
                     completion: completion)
                 return
             }
+            guard let targetApp else { completion.settle(); return }
             await self.performDelivery(
                 injected,
                 targetApp: targetApp,
@@ -447,7 +466,7 @@ final class TextInjector {
 
     private func performDelivery(
         _ injected: InjectedText,
-        targetApp: NSRunningApplication?,
+        targetApp: NSRunningApplication,
         expectedKeyword: String?,
         keywordLength: Int,
         automaticGeneration: AutomaticGeneration?,
@@ -461,17 +480,18 @@ final class TextInjector {
                 automaticGeneration: automaticGeneration),
             deliveryIsAllowed(
                 automaticGeneration: automaticGeneration,
-                targetApp: targetApp,
-                promptForInteractiveAccessibility: true),
+                targetApp: targetApp),
             prepareTarget()
         else { return }
 
-        let accessibilityReplacement = await replaceUsingAccessibility(
-            injected,
-            targetApp: targetApp,
-            expectedKeyword: expectedKeyword,
-            keywordLength: keywordLength,
-            automaticGeneration: automaticGeneration)
+        guard
+            let accessibilityReplacement = try? await replaceUsingAccessibility(
+                injected,
+                targetApp: targetApp,
+                expectedKeyword: expectedKeyword,
+                keywordLength: keywordLength,
+                automaticGeneration: automaticGeneration)
+        else { return }
         if accessibilityReplacement == .delivered {
             completion.confirm()
             return
@@ -495,8 +515,7 @@ final class TextInjector {
             guard
                 deliveryIsAllowed(
                     automaticGeneration: automaticGeneration,
-                    targetApp: targetApp,
-                    promptForInteractiveAccessibility: false),
+                    targetApp: targetApp),
                 postKey(code: CGKeyCode(kVK_LeftArrow), targetApp: targetApp)
             else { return }
             if index < offset - 1,
@@ -511,7 +530,7 @@ final class TextInjector {
     private func deliverUsingEvents(
         _ text: String,
         keywordLength: Int,
-        targetApp: NSRunningApplication?,
+        targetApp: NSRunningApplication,
         automaticGeneration: AutomaticGeneration?,
         prepareTarget: @MainActor () -> Bool
     ) async -> Bool {
@@ -544,8 +563,7 @@ final class TextInjector {
             lease.isOwned,
             deliveryIsAllowed(
                 automaticGeneration: automaticGeneration,
-                targetApp: targetApp,
-                promptForInteractiveAccessibility: false),
+                targetApp: targetApp),
             await postEventGroups(
                 deletionEvents,
                 targetApp: targetApp,
@@ -554,13 +572,20 @@ final class TextInjector {
             lease.isOwned,
             deliveryIsAllowed(
                 automaticGeneration: automaticGeneration,
-                targetApp: targetApp,
-                promptForInteractiveAccessibility: false)
+                targetApp: targetApp)
         else { return false }
 
         guard prepareTarget() else { return false }
-        let stateBeforePaste = accessibilityTextState(in: targetApp)
-        Paster.postCommandV(toPid: targetApp?.processIdentifier)
+        let stateBeforePaste: AccessibilityTextState?
+        do {
+            stateBeforePaste = try accessibilityTextState(in: targetApp)
+        } catch {
+            return false
+        }
+        guard lease.isOwned,
+            deliveryIsAllowed(automaticGeneration: automaticGeneration, targetApp: targetApp),
+            Paster.postCommandV(toPid: targetApp.processIdentifier)
+        else { return false }
         return await waitForPasteConfirmation(
             previousState: stateBeforePaste,
             pasteboardLease: lease,
@@ -571,7 +596,7 @@ final class TextInjector {
     private func deliverUsingUnicodeEvents(
         _ text: String,
         keywordLength: Int,
-        targetApp: NSRunningApplication?,
+        targetApp: NSRunningApplication,
         automaticGeneration: AutomaticGeneration?,
         prepareTarget: @MainActor () -> Bool
     ) async -> Bool {
@@ -579,8 +604,7 @@ final class TextInjector {
             let deletionEvents = makeDeletionEvents(count: keywordLength),
             deliveryIsAllowed(
                 automaticGeneration: automaticGeneration,
-                targetApp: targetApp,
-                promptForInteractiveAccessibility: false),
+                targetApp: targetApp),
             await postEventGroups(
                 deletionEvents,
                 targetApp: targetApp,
@@ -599,15 +623,14 @@ final class TextInjector {
     /// Each group is one keystroke, spaced so a target that stops accepting them halts the rest.
     private func postEventGroups(
         _ events: [[CGEvent]],
-        targetApp: NSRunningApplication?,
+        targetApp: NSRunningApplication,
         automaticGeneration: AutomaticGeneration?
     ) async -> Bool {
         for index in events.indices {
             guard
                 deliveryIsAllowed(
                     automaticGeneration: automaticGeneration,
-                    targetApp: targetApp,
-                    promptForInteractiveAccessibility: false)
+                    targetApp: targetApp)
             else { return false }
             post(events[index], targetApp: targetApp)
             if index < events.count - 1,
@@ -658,30 +681,15 @@ final class TextInjector {
 
     private func deliveryIsAllowed(
         automaticGeneration: AutomaticGeneration?,
-        targetApp: NSRunningApplication?,
-        promptForInteractiveAccessibility: Bool
+        targetApp: NSRunningApplication
     ) -> Bool {
-        if let automaticGeneration {
-            guard
-                automaticExpansionIsAllowed(
-                    generation: automaticGeneration,
-                    targetApp: targetApp),
-                let targetApp,
-                targetApp.isActive,
-                NSWorkspace.shared.frontmostApplication?.processIdentifier
-                    == targetApp.processIdentifier
-            else { return false }
-            return true
-        }
-        // Re-checked before every post, so a target that went away or went secure stops delivery.
-        guard targetAcceptsInjection(targetApp), let targetApp,
-            targetApp.isActive,
-            NSWorkspace.shared.frontmostApplication?.processIdentifier
-                == targetApp.processIdentifier
+        guard !Task.isCancelled, targetApp.isActive,
+            NSWorkspace.shared.frontmostApplication == targetApp
         else { return false }
-        return promptForInteractiveAccessibility
-            ? Permissions.ensureAccessibility()
-            : Permissions.isAccessibilityTrusted()
+        if let automaticGeneration {
+            return automaticExpansionIsAllowed(generation: automaticGeneration, targetApp: targetApp)
+        }
+        return targetAcceptsInjection(targetApp) && Permissions.canControl(targetApp)
     }
 
     private struct AccessibilityTextState: Equatable {
@@ -690,21 +698,18 @@ final class TextInjector {
     }
 
     private func activateAndWaitForTarget(
-        _ targetApp: NSRunningApplication?,
+        _ targetApp: NSRunningApplication,
         automaticGeneration: AutomaticGeneration?
     ) async -> Bool {
-        guard let targetApp else {
-            return deliveryIsAllowed(
-                automaticGeneration: automaticGeneration,
-                targetApp: nil,
-                promptForInteractiveAccessibility: false)
+        guard !Task.isCancelled, targetAcceptsInjection(targetApp),
+            Permissions.canControl(targetApp)
+        else { return false }
+        // An argument prompt can give Tinycast focus. Never take it back from a third app.
+        if automaticGeneration == nil || NSWorkspace.shared.frontmostApplication == .current {
+            targetApp.activate()
         }
-        activate(targetApp)
         for _ in 0..<50 {
-            if targetApp.isActive,
-                NSWorkspace.shared.frontmostApplication?.processIdentifier
-                    == targetApp.processIdentifier
-            {
+            if targetApp.isActive, NSWorkspace.shared.frontmostApplication == targetApp {
                 return true
             }
             if let automaticGeneration,
@@ -736,13 +741,12 @@ final class TextInjector {
     /// Rule 1: a renderer surface answers about its own model, so it is never written to over AX.
     private func replaceUsingAccessibility(
         _ injected: InjectedText,
-        targetApp: NSRunningApplication?,
+        targetApp: NSRunningApplication,
         expectedKeyword: String?,
         keywordLength: Int,
         automaticGeneration: AutomaticGeneration?
-    ) async -> AccessibilityReplacement {
-        guard let targetApp else { return .unavailable }
-        let state = await accessibilityTarget(
+    ) async throws(AccessibilityText.Refusal) -> AccessibilityReplacement {
+        let state = try await accessibilityTarget(
             in: targetApp,
             expectedKeyword: expectedKeyword,
             keywordLength: keywordLength,
@@ -752,27 +756,27 @@ final class TextInjector {
             return .unavailable
         }
 
-        guard setSelectedRange(target.replacementRange, in: target.element) else {
+        guard deliveryIsAllowed(automaticGeneration: automaticGeneration, targetApp: targetApp)
+        else { return .rejected }
+        guard try setSelectedRange(target.replacementRange, in: target.element) else {
             return .unavailable
         }
         guard
-            AXUIElementSetAttributeValue(
-                target.element,
-                kAXSelectedTextAttribute as CFString,
-                injected.text as CFString) == .success
+            try AccessibilityText.succeeded(
+                AXUIElementSetAttributeValue(
+                    target.element, kAXSelectedTextAttribute as CFString, injected.text as CFString))
         else {
-            _ = setSelectedRange(target.originalRange, in: target.element)
-            return .unavailable
+            return try setSelectedRange(target.originalRange, in: target.element) ? .unavailable : .rejected
         }
 
-        let readback = await settledReadback(of: injected, at: target)
+        let readback = try await settledReadback(of: injected, at: target)
         guard readback == .confirmed else {
-            _ = setSelectedRange(target.originalRange, in: target.element)
+            guard try setSelectedRange(target.originalRange, in: target.element) else { return .rejected }
             // An untouched value is a tier that did nothing; anything else moved text we cannot name.
             return readback == .untouched ? .unavailable : .rejected
         }
 
-        _ = setSelectedRange(
+        _ = try? setSelectedRange(
             NSRange(
                 location: target.replacementRange.location + injected.caretPrefixLength, length: 0),
             in: target.element)
@@ -782,14 +786,15 @@ final class TextInjector {
     /// Rule 3: the setter's success is not evidence, and neither is a value read mid-layout.
     private func settledReadback(
         of injected: InjectedText, at target: AccessibilityTarget
-    ) async -> TextReplacementPolicy.Readback {
+    ) async throws(AccessibilityText.Refusal) -> TextReplacementPolicy.Readback {
         var attempt = 0
         while true {
+            let observed = try AccessibilityText.attribute(kAXValueAttribute, in: target.element) as? String
             let readback = TextReplacementPolicy.readback(
                 originalValue: target.value,
                 replacementRange: target.replacementRange,
                 insertedText: injected.text,
-                observedValue: stringValue(in: target.element),
+                observedValue: observed,
                 attempt: attempt)
             guard readback == .pending else { return readback }
             // Cancelled after the write: whatever landed is no longer something we can describe.
@@ -806,9 +811,9 @@ final class TextInjector {
         expectedKeyword: String?,
         keywordLength: Int,
         automaticGeneration: AutomaticGeneration?
-    ) async -> AccessibilityTargetState {
+    ) async throws(AccessibilityText.Refusal) -> AccessibilityTargetState {
         for attempt in 0..<Self.convergenceAttempts {
-            let state = inspectAccessibilityTarget(
+            let state = try inspectAccessibilityTarget(
                 in: targetApp,
                 expectedKeyword: expectedKeyword,
                 keywordLength: keywordLength)
@@ -817,8 +822,7 @@ final class TextInjector {
                 automaticGeneration != nil,
                 deliveryIsAllowed(
                     automaticGeneration: automaticGeneration,
-                    targetApp: targetApp,
-                    promptForInteractiveAccessibility: false),
+                    targetApp: targetApp),
                 await wait(for: Self.convergenceInterval)
             else { return .unavailable }
         }
@@ -829,13 +833,13 @@ final class TextInjector {
         in targetApp: NSRunningApplication,
         expectedKeyword: String?,
         keywordLength: Int
-    ) -> AccessibilityTargetState {
-        guard let element = AccessibilityText.focusedElement(in: targetApp),
-            !usesTextMarkerSelection(element),
-            isAttributeSettable(kAXSelectedTextRangeAttribute, in: element),
-            isAttributeSettable(kAXSelectedTextAttribute, in: element),
-            let value = stringValue(in: element),
-            let originalRange = selectedRange(in: element)
+    ) throws(AccessibilityText.Refusal) -> AccessibilityTargetState {
+        guard let element = try AccessibilityText.focusedElement(in: targetApp),
+            try !usesTextMarkerSelection(element),
+            try isAttributeSettable(kAXSelectedTextRangeAttribute, in: element),
+            try isAttributeSettable(kAXSelectedTextAttribute, in: element),
+            let value = try AccessibilityText.attribute(kAXValueAttribute, in: element) as? String,
+            let originalRange = try AccessibilityText.selectedRange(of: element)
         else { return .unavailable }
 
         guard keywordLength > 0 else {
@@ -861,14 +865,8 @@ final class TextInjector {
     }
 
     /// Web content and Monaco expose selection only as markers; their `AXValue` trails or is empty.
-    private func usesTextMarkerSelection(_ element: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        guard
-            AXUIElementCopyAttributeValue(
-                element,
-                kAXSelectedTextMarkerRangeAttribute as CFString,
-                &value) == .success,
-            let value
+    private func usesTextMarkerSelection(_ element: AXUIElement) throws(AccessibilityText.Refusal) -> Bool {
+        guard let value = try AccessibilityText.attribute(kAXSelectedTextMarkerRangeAttribute, in: element)
         else { return false }
         return CFGetTypeID(value) == AXTextMarkerRangeGetTypeID()
     }
@@ -880,7 +878,7 @@ final class TextInjector {
     private func waitForPasteConfirmation(
         previousState: AccessibilityTextState?,
         pasteboardLease: TemporaryPasteboardLease,
-        targetApp: NSRunningApplication?,
+        targetApp: NSRunningApplication,
         automaticGeneration: AutomaticGeneration?
     ) async -> Bool {
         var readStateAfterPaste = false
@@ -888,15 +886,16 @@ final class TextInjector {
             guard pasteboardLease.isOwned,
                 deliveryIsAllowed(
                     automaticGeneration: automaticGeneration,
-                    targetApp: targetApp,
-                    promptForInteractiveAccessibility: false)
+                    targetApp: targetApp)
             else { return false }
 
-            if let previousState,
-                let currentState = accessibilityTextState(in: targetApp)
-            {
-                readStateAfterPaste = true
-                if currentState != previousState { return true }
+            do {
+                if let previousState, let current = try accessibilityTextState(in: targetApp) {
+                    readStateAfterPaste = true
+                    if current != previousState { return true }
+                }
+            } catch {
+                return false
             }
             if PasteConfirmationPolicy.acceptsUnconfirmedDelivery(
                 attempt: attempt,
@@ -911,82 +910,32 @@ final class TextInjector {
     }
 
     private func accessibilityTextState(
-        in targetApp: NSRunningApplication?
-    ) -> AccessibilityTextState? {
-        guard let targetApp,
-            let element = AccessibilityText.focusedElement(in: targetApp),
-            !usesTextMarkerSelection(element),
-            let value = stringValue(in: element),
-            let selectedRange = selectedRange(in: element)
+        in targetApp: NSRunningApplication
+    ) throws(AccessibilityText.Refusal) -> AccessibilityTextState? {
+        guard let element = try AccessibilityText.focusedElement(in: targetApp),
+            try !usesTextMarkerSelection(element),
+            let value = try AccessibilityText.attribute(kAXValueAttribute, in: element) as? String,
+            let selectedRange = try AccessibilityText.selectedRange(of: element)
         else { return nil }
         return AccessibilityTextState(value: value, selectedRange: selectedRange)
     }
 
-    private func stringValue(in element: AXUIElement) -> String? {
-        var value: CFTypeRef?
-        guard
-            AXUIElementCopyAttributeValue(
-                element,
-                kAXValueAttribute as CFString,
-                &value) == .success
-        else { return nil }
-        return value as? String
-    }
-
-    private func selectedRange(in element: AXUIElement) -> NSRange? {
-        var value: CFTypeRef?
-        guard
-            AXUIElementCopyAttributeValue(
-                element,
-                kAXSelectedTextRangeAttribute as CFString,
-                &value) == .success,
-            let value,
-            CFGetTypeID(value) == AXValueGetTypeID()
-        else { return nil }
-
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cfRange else { return nil }
-        var range = CFRange()
-        guard AXValueGetValue(axValue, .cfRange, &range) else { return nil }
-        return NSRange(location: range.location, length: range.length)
-    }
-
-    private func setSelectedRange(_ range: NSRange, in element: AXUIElement) -> Bool {
+    private func setSelectedRange(
+        _ range: NSRange, in element: AXUIElement
+    ) throws(AccessibilityText.Refusal) -> Bool {
         var cfRange = CFRange(location: range.location, length: range.length)
         guard let value = AXValueCreate(.cfRange, &cfRange) else { return false }
-        return AXUIElementSetAttributeValue(
-            element,
-            kAXSelectedTextRangeAttribute as CFString,
-            value) == .success
+        return try AccessibilityText.succeeded(
+            AXUIElementSetAttributeValue(
+                element, kAXSelectedTextRangeAttribute as CFString, value))
     }
 
-    private func isAttributeSettable(_ attribute: String, in element: AXUIElement) -> Bool {
+    private func isAttributeSettable(
+        _ attribute: String, in element: AXUIElement
+    ) throws(AccessibilityText.Refusal) -> Bool {
         var settable = DarwinBoolean(false)
-        guard
-            AXUIElementIsAttributeSettable(
-                element,
-                attribute as CFString,
-                &settable) == .success
-        else { return false }
-        return settable.boolValue
-    }
-
-    private func activate(_ targetApp: NSRunningApplication?) {
-        guard targetApp?.isTerminated == false else { return }
-        targetApp?.activate()
-    }
-
-    private func selection(in target: InjectionTarget?) -> String {
-        switch target {
-        case .ownEditor(let editor): return editor.injectableSelection
-        case .external(let app): return selectedText(in: app) ?? ""
-        case nil: return ""
-        }
-    }
-
-    private func selectedText(in targetApp: NSRunningApplication?) -> String? {
-        guard Permissions.isAccessibilityTrusted(), let targetApp else { return nil }
-        return AccessibilityText.selection(in: targetApp)
+        let status = AXUIElementIsAttributeSettable(element, attribute as CFString, &settable)
+        return try AccessibilityText.succeeded(status) && settable.boolValue
     }
 
     private func makeUnicodeEvents(_ text: String) -> [[CGEvent]]? {
@@ -1058,7 +1007,7 @@ final class TextInjector {
         return [down, up]
     }
 
-    private func postKey(code: CGKeyCode, targetApp: NSRunningApplication?) -> Bool {
+    private func postKey(code: CGKeyCode, targetApp: NSRunningApplication) -> Bool {
         guard let events = makeKeyEvents(code: code) else { return false }
         post(events, targetApp: targetApp)
         return true
@@ -1070,16 +1019,8 @@ final class TextInjector {
             value: Paster.tinycastEventTag)
     }
 
-    private func post(_ events: [CGEvent], targetApp: NSRunningApplication?) {
-        for event in events { post(event, targetApp: targetApp) }
-    }
-
-    private func post(_ event: CGEvent, targetApp: NSRunningApplication?) {
-        if let pid = targetApp?.processIdentifier {
-            event.postToPid(pid)
-        } else {
-            event.post(tap: .cghidEventTap)
-        }
+    private func post(_ events: [CGEvent], targetApp: NSRunningApplication) {
+        for event in events { event.postToPid(targetApp.processIdentifier) }
     }
 
     private func wait(for duration: Duration) async -> Bool {
@@ -1268,10 +1209,6 @@ struct PasteboardSnapshot {
 
     let items: [Item]
     let changeCount: Int
-
-    var firstStringData: Data? {
-        items.first?.values.first { $0.type == .string }?.data
-    }
 
     init?(pasteboard: any PasteboardAccess) {
         let changeCount = pasteboard.changeCount
