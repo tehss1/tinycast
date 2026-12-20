@@ -2,7 +2,7 @@ import Foundation
 
 /// One case per cause: a single "nothing selected" tells a reader to select what they selected.
 enum QuickActionFailure: LocalizedError, Equatable {
-    case needsAccessibility
+    case needsAccessibility(permission: String)
     case noTarget
     /// The app answered but exposes no focused text element — Chromium before its tree is built.
     case unreadableApp(String?)
@@ -13,9 +13,8 @@ enum QuickActionFailure: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .needsAccessibility:
-            return String(
-                localized: "Tinycast needs Accessibility permission to read text in other apps.")
+        case .needsAccessibility(let permission):
+            return String(localized: "Allow Tinycast under “\(permission)” in System Settings.")
         case .noTarget:
             return String(localized: "Focus a text field in another app first.")
         case .unreadableApp(let name?):
@@ -42,5 +41,8 @@ enum QuickActionFailure: LocalizedError, Equatable {
     }
 
     /// The only failure with somewhere to send the reader, and so the only one worth a dialog.
-    var opensAccessibilitySettings: Bool { self == .needsAccessibility }
+    var opensAccessibilitySettings: Bool {
+        if case .needsAccessibility = self { return true }
+        return false
+    }
 }

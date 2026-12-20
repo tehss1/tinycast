@@ -18,26 +18,47 @@ final class QuickActionRunner {
     static func input(
         for action: QuickAction, in targetApp: NSRunningApplication?, using injector: TextInjector
     ) async throws -> Input {
-        // A shortcut press is an explicit gesture, so it may prompt, as snippet expansion does.
-        guard Permissions.ensureAccessibility() else { throw QuickActionFailure.needsAccessibility }
         guard let targetApp,
             targetApp.bundleIdentifier != Bundle.main.bundleIdentifier
         else { throw QuickActionFailure.noTarget }
 
-        let reported = AccessibilityText.read(in: targetApp)
-        if case .text(let text) = reported { return .selection(try accepted(text)) }
-        if action == .rewrite, reported == .empty,
-            AccessibilityText.hasInsertionPoint(in: targetApp)
-        {
-            return .insertionPoint
+        return try await input(
+            from: AccessibilityText.read(in: targetApp, prompt: true),
+            appName: targetApp.localizedName,
+            insertionPoint: { () throws(AccessibilityText.Refusal) -> Bool in
+                guard action == .rewrite,
+                    let element = try AccessibilityText.focusedElement(in: targetApp)
+                else { return false }
+                return try AccessibilityText.selectedRange(of: element)?.length == 0
+            }
+        ) {
+            await injector.copySelection(from: targetApp)
         }
-        if let copied = await injector.copySelection(from: targetApp) {
+    }
+
+    static func input(
+        from reported: AccessibilityText.Selection, appName: String?,
+        insertionPoint: () throws(AccessibilityText.Refusal) -> Bool = { false },
+        copy: () async -> String?
+    ) async throws -> Input {
+        switch reported {
+        case .text(let text): return .selection(try accepted(text))
+        case .denied: throw QuickActionFailure.needsAccessibility(permission: Permissions.appControlName)
+        case .secure: throw QuickActionFailure.unreadableApp(appName)
+        case .noFocusedElement, .empty:
+            do {
+                if reported == .empty, try insertionPoint() { return .insertionPoint }
+            } catch {
+                if error == .denied {
+                    throw QuickActionFailure.needsAccessibility(permission: Permissions.appControlName)
+                }
+                throw QuickActionFailure.unreadableApp(appName)
+            }
+            guard let copied = await copy() else {
+                throw reported == .empty ? QuickActionFailure.noSelection : .unreadableApp(appName)
+            }
             return .selection(try accepted(copied))
         }
-        // Only when Accessibility saw a text element is "nothing is selected" the honest answer.
-        throw reported == .empty
-            ? QuickActionFailure.noSelection
-            : .unreadableApp(targetApp.localizedName)
     }
 
     static func accepted(_ text: String) throws -> String {

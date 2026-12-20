@@ -105,9 +105,6 @@ enum ReleaseFeed {
     private static let repositoryCharacters = CharacterSet(
         charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/")
 
-    /// The only artifact with an x86_64 slice, so the only one an Intel Mac can install.
-    private static let universalMarker = "-Universal-"
-
     /// The newest release this channel accepts, ignoring drafts and anything without a usable zip.
     static func newest(
         from data: Data, channel: ReleaseChannel, architecture: ReleaseArchitecture
@@ -132,7 +129,7 @@ enum ReleaseFeed {
             let version = AppVersion(entry.tagName),
             // A tag disagreeing with the prerelease flag is a mis-published release, not an update.
             version.isPrerelease == entry.prerelease,
-            let asset = asset(from: entry.assets, for: architecture)
+            let asset = asset(from: entry.assets, version: version, for: architecture)
         else { return nil }
         return AvailableRelease(
             version: version,
@@ -145,13 +142,12 @@ enum ReleaseFeed {
 
     /// Never the DMG: the updater expands an archive rather than mounting a volume.
     private static func asset(
-        from assets: [Entry.Asset], for architecture: ReleaseArchitecture
+        from assets: [Entry.Asset], version: AppVersion, for architecture: ReleaseArchitecture
     ) -> Entry.Asset? {
-        let zips = assets.filter { $0.name.hasSuffix(".zip") }
-        let universal = zips.first { $0.name.contains(universalMarker) }
+        let universal = assets.first { $0.name == "Tinycast-Universal-\(version).zip" }
         switch architecture {
         case .intel: return universal
-        case .appleSilicon: return zips.first { !$0.name.contains(universalMarker) } ?? universal
+        case .appleSilicon: return assets.first { $0.name == "Tinycast-\(version).zip" } ?? universal
         }
     }
 

@@ -27,6 +27,7 @@ final class DialogPanel: NSPanel, UpdateWorkWindow, AnimatedPanel {
             defer: false
         )
         isFloatingPanel = true
+        allowsToolTipsWhenApplicationIsInactive = true
         level = .dialog
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isMovableByWindowBackground = false

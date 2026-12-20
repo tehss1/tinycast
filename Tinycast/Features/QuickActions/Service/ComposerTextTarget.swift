@@ -76,7 +76,7 @@ final class ComposerTextTarget {
         body = ""
         selectedRange = selection ?? NSRange(location: NSNotFound, length: 0)
         scope = .focusedField(selection: selection)
-        selectionText = AccessibilityText.selectedText(of: field)
+        selectionText = try? AccessibilityText.selectedText(of: field)
         characterCount = Self.characterCount(of: field)
     }
 
@@ -90,12 +90,12 @@ final class ComposerTextTarget {
     }
 
     static func focusedField(in app: NSRunningApplication?) -> ComposerTextTarget? {
-        guard let app, let field = AccessibilityText.focusedElement(in: app) else { return nil }
-        return ComposerTextTarget(field: field, selection: AccessibilityText.selectedRange(of: field))
+        guard let app, let field = try? AccessibilityText.focusedElement(in: app) else { return nil }
+        return ComposerTextTarget(field: field, selection: try? AccessibilityText.selectedRange(of: field))
     }
 
     func isFocused(in app: NSRunningApplication) -> Bool {
-        guard let focused = AccessibilityText.focusedElement(in: app) else { return false }
+        guard let focused = try? AccessibilityText.focusedElement(in: app) else { return false }
         return CFEqual(focused, editor)
     }
 
@@ -117,7 +117,7 @@ final class ComposerTextTarget {
                 text: narrowedSelection?.text ?? selectionText)
             else { return false }
             if excludingSelectionEdges, narrowedSelection == nil, let app,
-                let focused = AccessibilityText.focusedElement(in: app)
+                let focused = try? AccessibilityText.focusedElement(in: app)
             {
                 deselectEdges(in: focused)
             }
@@ -168,7 +168,7 @@ final class ComposerTextTarget {
 
     /// Best effort: a field that refuses the narrower range keeps the selection as it was.
     private func deselectEdges(in field: AXUIElement) {
-        guard let selectionText, let selected = AccessibilityText.selectedRange(of: field),
+        guard let selectionText, let selected = try? AccessibilityText.selectedRange(of: field),
             let inner = QuickActionOutput.innerRange(of: selectionText, at: selected)
         else { return }
         let text = (selectionText as NSString).substring(
@@ -184,10 +184,10 @@ final class ComposerTextTarget {
     func restoreSelection(in app: NSRunningApplication?) {
         guard let narrowed = narrowedSelection else { return }
         narrowedSelection = nil
-        guard let app, let focused = AccessibilityText.focusedElement(in: app),
+        guard let app, let focused = try? AccessibilityText.focusedElement(in: app),
             CFEqual(focused, editor),
-            AccessibilityText.selectedRange(of: focused) == narrowed.range,
-            AccessibilityText.selectedText(of: focused) == narrowed.text
+            (try? AccessibilityText.selectedRange(of: focused)) == narrowed.range,
+            (try? AccessibilityText.selectedText(of: focused)) == narrowed.text
         else { return }
         _ = Self.select(narrowed.original, in: focused)
     }
@@ -198,13 +198,13 @@ final class ComposerTextTarget {
             AXUIElementSetAttributeValue(
                 field, kAXSelectedTextRangeAttribute as CFString, value) == .success
         else { return false }
-        return AccessibilityText.selectedRange(of: field) == range
+        return (try? AccessibilityText.selectedRange(of: field)) == range
     }
 
     private func prepareField(
         in app: NSRunningApplication?, selection: NSRange?, text selectionText: String?
     ) -> Bool {
-        guard let app, let focused = AccessibilityText.focusedElement(in: app) else {
+        guard let app, let focused = try? AccessibilityText.focusedElement(in: app) else {
             preparationFailure = .fieldChanged
             return false
         }
@@ -218,7 +218,7 @@ final class ComposerTextTarget {
             return false
         }
         let sameElement = CFEqual(focused, editor)
-        if sameElement, let selection, AccessibilityText.selectedRange(of: focused) != selection {
+        if sameElement, let selection, (try? AccessibilityText.selectedRange(of: focused)) != selection {
             preparationFailure = .selectionChanged
             return false
         }
@@ -227,7 +227,7 @@ final class ComposerTextTarget {
             return false
         }
         if let selectionText {
-            guard AccessibilityText.selectedText(of: focused) == selectionText else {
+            guard (try? AccessibilityText.selectedText(of: focused)) == selectionText else {
                 preparationFailure = .selectionChanged
                 return false
             }
