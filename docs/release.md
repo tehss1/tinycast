@@ -67,8 +67,13 @@ whole bar in [testing.md](testing.md#definition-of-done) locally before opening 
 
 ## Releasing
 
-`.github/workflows/release.yml` builds and publishes a DMG from GitHub Actions, no local machine
-needed. Run it from the **Actions** tab (`Release` → **Run workflow**) and pick:
+Fork (Composer) releases are built and published by the server release controller
+(`uit-tinycast-release`), which runs `Scripts/release-local.sh --mini` on the release Mac. See
+[Customized release feed](#customized-release-feed) below.
+
+Upstream uses `.github/workflows/release.yml` to build and publish a DMG from GitHub Actions; this
+fork retains that workflow from upstream but does not use it for its releases. Upstream runs it from
+the **Actions** tab (`Release` → **Run workflow**) and picks:
 
 - **channel**: `beta` or `stable`. Each builds a distinct app (`Tinycast Beta.app` / `Tinycast.app`)
   with its own bundle id, alongside the local `Tinycast Dev.app`. Beta gets an auto-incrementing
@@ -89,22 +94,26 @@ build time.
 ### Customized release feed
 
 A customized build keeps its changes while receiving official Tinycast improvements through a fork.
-The fork's `main` branch owns the custom code. `.github/workflows/sync-upstream.yml` checks the
-official repository every day and follows its latest stable release tag rather than `upstream/main`,
-so the fork only ever ships code the official project has published. A new release is merged onto
-`automation/upstream-sync`, tested with `.github/workflows/verify.yml`, fast-forwarded into `main`,
-and published by dispatching the Release workflow with the official base version. A `main` that
-already contains the release but has no matching `-composer` release is published the same way.
+The fork's `main` branch owns the custom code. In this fork, the server release controller
+(`uit-tinycast-release`) builds and publishes fork releases by running
+`Scripts/release-local.sh --mini` on the release Mac; release mode publishes only a commit that is
+already on `main`. For upstream syncs, `uit-tinycast-release --upstream-check` only detects and
+reports a newer official stable release and does not merge anything. Upstream syncs land on `main`
+through a normal reviewed pull request (merge the official release tag, verify, review, merge),
+after which the controller publishes that `main` commit.
 
-A merge conflict, a Composer file deletion or missing ownership/encryption/feed wiring, a failing
-test or a `main` that moved stops the run before anything reaches
-`main`, and opens one issue per official release, labelled `upstream-sync` and assigned to the
-fork's owner. A cancelled run reports the same way. Merge that release into `main` locally and push;
-the next run publishes it and closes the issue. The sync branch is deleted only after the Release
-workflow is dispatched. A Release run that then fails or is cancelled opens its own issue, labelled
-`release-failure`, since nobody is watching a build the sync started. The default Actions
-token may not push a change under `.github/workflows/`, so a release that carries one stops the same
-way unless the fork has a `SYNC_TOKEN` secret: a token with contents and workflows write access.
+The GitHub Actions workflows (`.github/workflows/sync-upstream.yml`, `.github/workflows/verify.yml`,
+and `.github/workflows/release.yml` dispatch) are retained in the repository for the Actions-based
+fork path, but are disabled in this fork. When enabled in an Actions-based fork,
+`sync-upstream.yml` checks the official repository daily for its latest stable release tag (rather
+than `upstream/main`), merges it onto `automation/upstream-sync`, tests it with `verify.yml`,
+fast-forwards `main`, and dispatches the Release workflow with the official base version (or
+publishes a `main` that already contains the release without a matching `-composer` release). In
+that disabled Actions path, a merge conflict, a Composer file deletion or missing
+ownership/encryption/feed wiring, a failing test, a moved `main`, or a cancelled run stops before
+updating `main` and opens an `upstream-sync` issue; a failed or cancelled Release run opens a
+`release-failure` issue; and syncing a release that modifies `.github/workflows/` requires a
+`SYNC_TOKEN` secret with contents and workflows write access.
 
 A fork that cannot run Actions does the same from a Mac with `./Scripts/release-local.sh`: the
 merge, the Composer retention check, then `verify.yml`'s checks with a Debug build that adds no new
@@ -142,11 +151,13 @@ The server release controller reads that file from the build commit. Match `MARK
 `project.yml` for local builds and regenerate the Xcode project.
 
 Publish a stable fork release using the base version of the official release it includes. The fork
-adds `-composer.<Actions run number>` automatically, so its tag never collides with the official tag
-and every rebuild is newer than the previous customized build. Before the first release, add
-`SIGNING_P12_BASE64` and `SIGNING_P12_PASSWORD` as repository secrets using the certificate that
-signed the installed custom app. A different certificate makes the installed app reject the
-download. Do not relax `BundleSignature` to work around a mismatch.
+adds `-composer.<N>` automatically (incremented by the server release controller or
+`Scripts/release-local.sh`; the retained Actions workflow uses the Actions run number), so its tag
+never collides with the official tag and every rebuild is newer than the previous customized build.
+When using the Actions workflow, add `SIGNING_P12_BASE64` and `SIGNING_P12_PASSWORD` as repository
+secrets before the first release using the certificate that signed the installed custom app. A
+different certificate makes the installed app reject the download. Do not relax `BundleSignature` to
+work around a mismatch.
 
 The fork does not update the official Homebrew tap, dispatch the official website, or send official
 Discord announcements. Release inputs pass through environment variables and must be a numeric
