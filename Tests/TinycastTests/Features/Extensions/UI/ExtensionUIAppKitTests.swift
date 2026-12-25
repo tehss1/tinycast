@@ -92,8 +92,9 @@ extension ExtensionsSuite.UI {
             }
         }
 
+        /// Four columns divide 752 into whole points, so their widths match on 1x and 2x displays.
         private static let columnCases: [(Int?, CGFloat, Int)] = [
-            (nil, 750, 2), (1, 750, 1), (4, 750, 4), (.max, 750, 4), (3, 420, 2), (3, 320, 1)
+            (nil, 750, 2), (1, 750, 1), (4, 752, 4), (.max, 752, 4), (3, 420, 2), (3, 320, 1)
         ]
 
         private static func textField(_ name: String, span: Int? = nil) -> ExtensionUI.Form.Field {
