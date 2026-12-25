@@ -56,11 +56,17 @@ extension MigrationsSuite {
         @Test(arguments: [false, true])
         func silentUpgradeAndLocalRemovalLeaveCloudRecordsAlone(removedLocally: Bool) async throws {
             if removedLocally {
-                LegacyExtensionChoice.confirmRemoval(in: defaults.defaults, includingICloud: false)
+                let folder = scratch.url.appending(path: "Support")
+                defaults.defaults.set(["weather"], forKey: "extensionCustomSearchPaths")
+                let choice = try #require(
+                    LegacyExtensionChoice(defaults: defaults.defaults, support: folder, channel: .stable))
+                _ = choice.remove(
+                    defaults: defaults.defaults, support: folder, caches: folder, temporary: folder,
+                    includingICloud: false)
             }
             defaults.defaults.set(true, forKey: "iCloudSyncEnabled")
             let session = makeSession(
-                store, removal: LegacyExtensionChoice.confirmedRemoval(in: defaults.defaults))
+                store, removal: LegacyExtensionChoice.confirmedCloudRemoval(in: defaults.defaults))
             let records = [
                 try record(installation, key: "weather"),
                 try record(SyncSourceID.launcherShortcuts.recordName(for: command), key: command),

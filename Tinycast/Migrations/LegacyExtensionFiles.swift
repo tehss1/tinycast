@@ -148,13 +148,73 @@ enum LegacyExtensionFiles {
             .map { "CloudSync/Deferred/\($0)" }
     }
 
+    /// Every file `remove` would delete, at any depth, with what tells it from a replacement. Empty
+    /// folders and Finder metadata do not count, as in `userContent`.
+    static func stamps(in support: URL, caches: URL?) -> [String: String] {
+        var found: [String: String] = [:]
+        if kind(of: support) == .directory {
+            for name in dataNames { stamp(support.appending(path: name), as: name, into: &found) }
+            let root = support.appending(path: "extensions")
+            if kind(of: root) == .link { stamp(root, as: "extensions", into: &found) }
+            for item in contents(of: root) {
+                switch child(item) {
+                case .kept, .finderMetadata, .unrecognized: break
+                case .link, .unreadable, .install:
+                    stamp(item, as: "extensions/\(item.lastPathComponent)", into: &found)
+                }
+            }
+            let sync = support.appending(path: "CloudSync")
+            if kind(of: sync) == .directory {
+                let shortcuts = Set(deferredContent(in: sync.appending(path: "state.json")))
+                for file in contents(of: sync.appending(path: "Deferred")) {
+                    let name = "CloudSync/Deferred/\(file.lastPathComponent)"
+                    guard shortcuts.contains(name) || LegacyExtensionSync.isRecord(file.lastPathComponent)
+                    else { continue }
+                    stamp(file, as: name, into: &found)
+                }
+            }
+            if let data = try? Data(contentsOf: support.appending(path: rankingName)) {
+                for (key, visit) in visits(in: data) where LegacyExtensionMigration.isEntry(key) {
+                    found["\(rankingName)/\(key)"] = "\(visit)"
+                }
+            }
+        }
+        if let caches, kind(of: caches) == .directory {
+            for file in contents(of: caches.appending(path: "CloudSync"))
+            where LegacyExtensionSync.isRecord(file.lastPathComponent) {
+                stamp(file, as: "Caches/CloudSync/\(file.lastPathComponent)", into: &found)
+            }
+        }
+        return found
+    }
+
+    private static func stamp(_ item: URL, as name: String, into found: inout [String: String]) {
+        guard item.lastPathComponent != finderMetadata else { return }
+        var info = stat()
+        guard lstat(item.path, &info) == 0 else {
+            if errno != ENOENT, errno != ENOTDIR { found[name] = "unreadable" }
+            return
+        }
+        // Never followed: a link is an item of its own.
+        guard info.st_mode & S_IFMT == S_IFDIR else {
+            let modified = info.st_mtimespec
+            found[name] = "\(info.st_ino) \(info.st_size) \(modified.tv_sec).\(modified.tv_nsec)"
+            return
+        }
+        guard let children = listing(of: item) else {
+            found[name] = "unreadable"
+            return
+        }
+        for child in children { stamp(child, as: "\(name)/\(child.lastPathComponent)", into: &found) }
+    }
+
     /// Icons usually live in `assets/`, but a few manifests point at the extension's root.
     private static func icon(_ name: String, in folder: URL) -> URL? {
         [folder.appending(path: "assets").appending(path: name), folder.appending(path: name)]
             .first { type(of: $0) == .typeRegular }
     }
 
-    /// Only a confirmed cleanup calls this, before any store opens what it deletes.
+    /// Only the cleanup a Remove click allows calls this, before any store opens what it deletes.
     static func remove(in support: URL, caches: URL, temporary: URL) {
         if type(of: support) == .typeDirectory {
             for name in dataNames { removeItem(support.appending(path: name)) }

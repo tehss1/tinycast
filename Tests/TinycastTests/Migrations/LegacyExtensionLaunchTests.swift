@@ -48,13 +48,44 @@ extension MigrationsSuite {
 
         private func launch(_ channel: ReleaseChannel = .stable) -> LegacyExtensionChoice? {
             LegacyExtensionChoice.prepareLaunch(
-                defaults: defaults, support: support, caches: caches,
-                temporary: scratch.url.appending(path: "Temp"), channel: channel)
+                defaults: defaults, support: support, caches: caches, channel: channel)
         }
 
-        private func remove(_ choice: LegacyExtensionChoice, includingICloud: Bool = false) {
-            LegacyExtensionChoice.confirmRemoval(
-                in: defaults, includingICloud: includingICloud, covering: choice.content)
+        @discardableResult
+        private func remove(
+            _ choice: LegacyExtensionChoice, includingICloud: Bool = false
+        ) -> LegacyExtensionChoice.Outcome {
+            choice.remove(
+                defaults: defaults, support: support, caches: caches,
+                temporary: scratch.url.appending(path: "Temp"), includingICloud: includingICloud)
+        }
+
+        /// The new question a Remove click led to because something was not covered.
+        private func changed(_ outcome: LegacyExtensionChoice.Outcome) -> LegacyExtensionChoice? {
+            guard case .changed(let choice) = outcome else { return nil }
+            return choice
+        }
+
+        /// The new question a Remove click led to because something could not be deleted.
+        private func incomplete(_ outcome: LegacyExtensionChoice.Outcome) -> LegacyExtensionChoice? {
+            guard case .incomplete(let choice) = outcome else { return nil }
+            return choice
+        }
+
+        private func isRemoved(_ outcome: LegacyExtensionChoice.Outcome) -> Bool {
+            guard case .removed = outcome else { return false }
+            return true
+        }
+
+        /// What an earlier build saved for its next launch to act on.
+        private func saveOldAnswer(_ answer: Any, covering content: Set<String>) {
+            defaults.set(answer, forKey: "legacyExtensionRemovalConfirmed")
+            defaults.set(content.sorted(), forKey: "legacyExtensionRemovalContent")
+            defaults.set(true, forKey: "legacyExtensionCloudRemovalConfirmed")
+        }
+
+        private var savedAnswers: [String] {
+            defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("legacyExtension") }
         }
 
         @discardableResult
@@ -104,7 +135,7 @@ extension MigrationsSuite {
             remove(try #require(launch()))
             #expect(launch() == nil)
             #expect(!exists(path))
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
+            #expect(savedAnswers.isEmpty)
         }
 
         @Test(arguments: leftoverChoices)
@@ -202,7 +233,7 @@ extension MigrationsSuite {
             for key in Self.leftoverChoices { choose(key) }
             let choices = LegacyExtensionMigration.userContent(in: defaults)
             // Not even an answer left in the shared folders lets one clean up.
-            LegacyExtensionChoice.confirmRemoval(in: defaults, includingICloud: true)
+            saveOldAnswer(2, covering: choices)
 
             #expect(launch(.development) == nil)
             #expect(exists("Support/extensions/weather/show.js"))
@@ -210,7 +241,21 @@ extension MigrationsSuite {
             #expect(LegacyExtensionMigration.userContent(in: defaults) == choices)
         }
 
-        // MARK: One answer, one cleanup
+        // MARK: One click, one cleanup
+
+        @Test func removeCleansUpAtOnceAndSavesNoAnswer() throws {
+            try install()
+            for path in Self.leftoverFiles { try write(path) }
+            for key in Self.leftoverChoices { choose(key) }
+            let asked = try #require(launch())
+            #expect(isRemoved(remove(asked)))
+
+            #expect(!exists("Support/extensions"))
+            for path in Self.leftoverFiles { #expect(!exists(path)) }
+            #expect(LegacyExtensionMigration.userContent(in: defaults).isEmpty)
+            #expect(savedAnswers.isEmpty)
+            #expect(launch() == nil)
+        }
 
         @Test func anExtensionPutBackAfterRemoveAsksAgain() throws {
             try install()
@@ -225,62 +270,151 @@ extension MigrationsSuite {
             #expect(exists("Support/extensions/weather/show.js"))
         }
 
-        @Test func anInterruptedCleanupFinishesWithoutAskingAgain() throws {
+        @Test func aQuestionInterruptedBeforeItsCleanupAsksAgain() throws {
             try install()
             try write("Support/extension-data/weather.json")
-            remove(try #require(launch()))
+            let asked = try #require(launch())
+            #expect(savedAnswers.isEmpty)
+            let again = try #require(launch())
+            #expect(again.content == asked.content)
+            #expect(exists("Support/extensions/weather/show.js"))
+            #expect(exists("Support/extension-data/weather.json"))
+        }
+
+        @Test func anInterruptedCleanupAsksAgain() throws {
+            try install()
+            try write("Support/extension-data/weather.json")
             // The crash came after the script went but before the manifest or the data did.
             try files.removeItem(at: support.appending(path: "extensions/weather/show.js"))
 
-            #expect(launch() == nil)
+            for _ in 0..<2 {
+                let choice = try #require(launch())
+                #expect(choice.content == ["extensions/weather", "extension-data/weather.json"])
+                #expect(exists("Support/extensions/weather/package.json"))
+                #expect(exists("Support/extension-data/weather.json"))
+            }
+            let asked = try #require(launch())
+            #expect(isRemoved(remove(asked)))
             #expect(!exists("Support/extensions"))
             #expect(!exists("Support/extension-data"))
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
         }
 
-        @Test func aFailedDeletionKeepsItsAnswerForThoseItemsOnly() throws {
+        @Test func aFailedDeletionAsksAgainAtTheNextLaunch() throws {
             let folder = "Support/extension-support/weather"
             try write("\(folder)/file")
             try write("Support/extension-data/weather.json")
             try setPermissions(0o555, folder)
             defer { try? setPermissions(0o755, folder) }
-            remove(try #require(launch()))
+            let asked = try #require(launch())
+            let left = try #require(incomplete(remove(asked)))
+            #expect(left.content == ["extension-support/weather"])
+            #expect(!exists("Support/extension-data"))
+            #expect(savedAnswers.isEmpty)
 
+            // Even once the file can be deleted, a launch only asks.
+            try setPermissions(0o755, folder)
             for _ in 0..<2 {
-                #expect(launch() == nil)
+                let again = try #require(launch())
+                #expect(again.content == left.content)
                 #expect(exists("\(folder)/file"))
-                #expect(!exists("Support/extension-data"))
-                #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == .local)
             }
 
-            // The first pass finished with this data, so its return needs an answer of its own.
-            try write("Support/extension-data/weather.json")
-            #expect(launch() != nil)
-            #expect(exists("Support/extension-data/weather.json"))
-            try files.removeItem(at: support.appending(path: "extension-data"))
-
-            try setPermissions(0o755, folder)
-            #expect(launch() == nil)
+            // A new file in the same folder is not part of what the first answer left behind.
+            try write("\(folder)/new")
+            let latest = try #require(launch())
+            #expect(changed(remove(left)) != nil)
+            #expect(exists("\(folder)/file"))
+            #expect(exists("\(folder)/new"))
+            #expect(isRemoved(remove(latest)))
             #expect(!exists(folder))
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
         }
 
-        @Test func contentAddedAfterTheAnswerIsNotSweptByIt() throws {
+        @Test func contentPutBackAfterAFailedDeletionAsksAgain() throws {
+            let folder = "Support/extensions/weather"
             try install()
-            remove(try #require(launch()))
+            try write("Support/extension-support/weather/file")
+            try setPermissions(0o555, folder)
+            defer { try? setPermissions(0o755, folder) }
+            let asked = try #require(launch())
+            let left = try #require(incomplete(remove(asked)))
+            #expect(left.content == ["extensions/weather"])
+
+            try setPermissions(0o755, folder)
+            try files.removeItem(at: scratch.url.appending(path: folder))
+            try install()
+            try write("\(folder)/mine.txt")
+            try write("Support/extension-support/weather/new")
+            let again = try #require(launch())
+            #expect(again.content == ["extensions/weather", "extension-support/weather"])
+            // The answer given in the same session does not stretch to it either.
+            #expect(changed(remove(left)) != nil)
+            #expect(exists("\(folder)/mine.txt"))
+            #expect(exists("\(folder)/show.js"))
+            #expect(exists("Support/extension-support/weather/new"))
+        }
+
+        /// Each one changes what a question that is still open covers.
+        private nonisolated static let additions = [
+            "Support/extension-support/weather/cache/new", "Support/extension-support/weather/cache/file",
+            "Support/extension-data/github.json", "Support/extensions/weather/assets/new.png",
+            "Support/CloudSync/Deferred/\(syncedInstall)", "Caches/CloudSync/\(syncedInstall)"
+        ]
+
+        @Test(arguments: additions)
+        func contentThatAppearsWhileAskingStopsTheCleanup(path: String) throws {
+            try install()
+            try write("Support/extension-support/weather/cache/file")
+            let asked = try #require(launch())
+            try write(path, "added while the question was open")
+
+            let choice = try #require(changed(remove(asked)))
+            #expect(exists(path))
+            #expect(exists("Support/extensions/weather/show.js"))
+            #expect(exists("Support/extension-support/weather/cache/file"))
+            #expect(isRemoved(remove(choice)))
+            #expect(!exists(path))
+        }
+
+        @Test func anExtensionAddedWhileAskingStopsTheCleanup() throws {
+            try install()
+            let asked = try #require(launch())
             try install("github")
-            let choice = try #require(launch())
+            let choice = try #require(changed(remove(asked)))
             #expect(choice.installs.map(\.title) == ["github", "weather"])
             #expect(exists("Support/extensions/weather/show.js"))
             #expect(exists("Support/extensions/github/show.js"))
         }
 
-        @Test func anAnswerFromAnEarlierBuildCoversNothing() throws {
+        @Test func aSettingChangedWhileAskingStopsTheCleanup() throws {
+            choose("launcherAliases")
+            let asked = try #require(launch())
+            defaults.set([Self.command: "new"], forKey: "launcherAliases")
+            #expect(changed(remove(asked)) != nil)
+            let aliases = defaults.dictionary(forKey: "launcherAliases") as? [String: String]
+            #expect(aliases == [Self.command: "new"])
+        }
+
+        @Test func whatIsGoneSinceAskingNeedsNoNewQuestion() throws {
             try install()
-            defaults.set(2, forKey: "legacyExtensionRemovalConfirmed")
-            #expect(launch() != nil)
-            #expect(exists("Support/extensions/weather/show.js"))
-            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+            try write("Support/extension-data/weather.json")
+            let asked = try #require(launch())
+            try files.removeItem(at: support.appending(path: "extension-data"))
+            #expect(isRemoved(remove(asked)))
+            #expect(!exists("Support/extensions"))
+        }
+
+        @Test(arguments: [1, 2])
+        func anAnswerFromAnEarlierBuildDeletesNothing(answer: Int) throws {
+            try install()
+            try write("Support/extension-data/weather.json")
+            saveOldAnswer(answer, covering: ["extensions/weather", "extension-data/weather.json"])
+            for _ in 0..<2 {
+                #expect(launch() != nil)
+                #expect(exists("Support/extensions/weather/show.js"))
+                #expect(exists("Support/extension-data/weather.json"))
+                #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+                #expect(savedAnswers.isEmpty)
+            }
         }
 
         // MARK: Unreadable locations
@@ -326,12 +460,25 @@ extension MigrationsSuite {
             try install()
             remove(try #require(launch()), includingICloud: true)
             #expect(launch() == nil)
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
             #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == .localAndICloud)
 
             // iCloud consent never stands in for the question about this Mac.
             try install()
             remove(try #require(launch()))
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+        }
+
+        @Test func onlyACompletedRemoveGivesICloudConsent() throws {
+            let folder = "Support/extension-support/weather"
+            try write("\(folder)/file")
+            let opened = try #require(launch())
+            try write("\(folder)/new")
+            let choice = try #require(changed(remove(opened, includingICloud: true)))
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+
+            try setPermissions(0o555, folder)
+            defer { try? setPermissions(0o755, folder) }
+            #expect(incomplete(remove(choice, includingICloud: true)) != nil)
             #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
         }
 

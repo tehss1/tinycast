@@ -56,14 +56,14 @@ would delete: a recognized install, a link, extension data or support files, sav
 favorites, hidden items, search paths, appearances, launcher learning, or synced payloads. A location
 that cannot be read or listed counts as found. Detection and deletion share the same lists. Switches,
 bookkeeping, empty folders and folders holding only `.DS_Store` do not ask, and stay until a
-confirmed cleanup.
+cleanup the user chose.
 
 With no recognized install the dialog asks about old extension data and lists nothing.
-`LegacyExtensionChoiceSession` runs in place of
-`TinycastApp`, so no store, sync or cleanup touches the data before the answer. It is the one dialog
-presented outside `DialogController`. `LegacyExtensionChoiceView` builds a wide dialog from
-`DialogPanel`, `DialogSymbol` and the modal action buttons: the installs with their icons, one line
-per choice, and Quit leading the actions. It stays up when another app is active.
+`LegacyExtensionChoiceSession` runs in place of `TinycastApp`, so no store or sync touches the data
+before the answer or during the cleanup. It is the one dialog presented outside `DialogController`.
+`LegacyExtensionChoiceView` builds a wide dialog from `DialogPanel`, `DialogSymbol` and the modal
+action buttons: the installs with their icons, one line per choice, and Quit leading the actions. It
+stays up when another app is active.
 
 - **Keep Extensions** installs the channel's last release that runs them through
   `UpdateInstaller`, with the code-signing checks of any update. In this fork that is
@@ -74,21 +74,25 @@ per choice, and Quit leading the actions. It stays up when another app is active
   `LegacyExtensionChoice.updateChecksResume` (February 1, 2027). The older release then offers no
   update until that date passes, and Settings → About reads "Last checked in N days" until then.
   The rewrite also drops the record naming this build as installed, which the older release would
-  report as a failed update. A Check for Updates ends the pause, and a later upgrade asks again. A
+  report as a failed update. A Check for Updates, or a release announced by a release script on the
+  same Mac, ends the pause, and a later upgrade asks again. A
   failure offers Try Again, the release's disk image or a return to the question.
-- **Remove Extensions** or **Remove Data** saves the choice in `legacyExtensionRemovalConfirmed` and
-  what it found in `legacyExtensionRemovalContent` before relaunch. The next launch cleans up before
-  the app starts. The answer is used up once nothing is left, so extensions put back later ask again.
-  After a crash or a failed deletion it stays, limited to what remains, and the next launch retries
-  without asking. Anything the answer does not list asks first, and nothing is deleted until then.
-  An answer saved by a build that kept no list covers nothing.
-- With iCloud Sync on, the dialog mentions iCloud and also saves
-  `legacyExtensionCloudRemovalConfirmed`. Only that key lets sync delete records. It outlives the local
-  cleanup, because sync has to retry, and a later answer with sync off clears it. An answer with sync
-  off stays local even if the user turns sync on later.
+- **Remove Extensions** or **Remove Data** allows one cleanup, which `LegacyExtensionChoice.remove`
+  runs at once, in the same process and before relaunch. It first reads everything again. If anything
+  was added or replaced since the question, down to a file in a listed folder, it deletes nothing and
+  asks again. No local answer is saved, so whatever a crash or a failed deletion leaves, and anything
+  put back later, gets a new question. `prepareLaunch` never deletes this data. If an item cannot be
+  deleted, the dialog names it and leads back to the question, where Quit and Keep still work.
+- `prepareLaunch` discards the answers earlier builds saved, `legacyExtensionRemovalConfirmed`,
+  `legacyExtensionRemovalContent` and `legacyExtensionCloudRemovalConfirmed`, without acting on them.
+- With iCloud Sync on, the dialog mentions iCloud, and a completed cleanup saves
+  `legacyExtensionCloudRemovalConsent`. Only that key lets sync delete records. It outlives the local
+  cleanup, because sync has to retry, and has no time limit: records that reach iCloud later are deleted
+  too, without a new question, until a later answer with sync off clears it. An answer with sync off
+  stays local even if the user turns sync on later.
 - **Quit** changes nothing, and the next launch asks again.
 
-A confirmed cleanup does the following:
+The cleanup does the following:
 
 - Leave the local `extensionsEnabled` preference untouched. If the key is absent, the switch
   stays off by default.
@@ -147,8 +151,7 @@ to sync. Old clients can publish retired data again after retirement.
   `aPostponedRecordSkipsChecksAndForgetsTheInstallUntilItsDate` in `UpdateCheckTests.swift`.
   Delete `MigrationsSuite.swift` if no other migration tests use it.
   Remove the `LegacyExtensionChoice` branch from `Tinycast/App/TinycastApp.swift`. The
-  `legacyExtensionRemovalConfirmed`, `legacyExtensionRemovalContent` and
-  `legacyExtensionCloudRemovalConfirmed` keys stay in user defaults, unread.
+  `legacyExtensionCloudRemovalConsent` key stays in user defaults, unread.
 - [ ] Remove the keys only the choice uses from `Tinycast/Resources/Localizable.xcstrings`, after a
   search shows no other use: "Keep your Raycast extensions?", "Sorry, this version of %@ can’t run
   them. I’m building native Tinycast extensions that are more secure and use less memory.", "Keep
@@ -200,7 +203,7 @@ which `DialogController` uses too, and `UpdateCheckStore.cacheURL`, the store's 
 Search without case sensitivity for `LegacyExtension`, `republishFavorites`, `postponeChecks`,
 `updateChecksResume`, `remove-legacy-extensions`, `raycastBackupNoticeAcknowledged`,
 `extension-commands.json`, `extensions.showInLauncher`, `extension:` and `Raycast`. The first term
-also finds `legacyExtensionDeletes`, `legacyExtensionFavorites`, `legacyExtensionRemoval` and the three
+also finds `legacyExtensionDeletes`, `legacyExtensionFavorites`, `legacyExtensionRemoval` and the
 answer keys. Review every hit; the Raycast import feature keeps its own.
 Relaunch with a saved `CloudSync/state.json` that still holds `legacyExtensionFavorites` and
 confirm sync resumes.
@@ -211,7 +214,8 @@ first Mac keeps its synced extensions, shortcuts and favorites after the second 
 Repeat with **Remove Extensions** while sync is off, then turn it on. Only removal confirmed
 with sync on should delete the extensions on the first Mac.
 Put an old extension back after **Remove Extensions** and confirm the next launch asks again. Launch
-with only old data left, choose **Quit**, and confirm it is still there.
+with only old data left, choose **Quit**, and confirm it is still there. Lock a file in
+`extension-support/`, choose **Remove Data**, and confirm the dialog names it and can still be left.
 Confirm unrelated projects and native bundles survive. Retry with a previously locked asset
 and check a deferred payload missing from the index. In both builds, verify that
 `extensionsEnabled` stays on, off or absent across cleanup. In Tinycast Dev, change the switch

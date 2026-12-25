@@ -4,6 +4,7 @@ import Testing
 @testable import Tinycast
 
 extension MigrationsSuite {
+    @MainActor
     @Suite("Legacy Extension Choice")
     struct LegacyExtensionChoiceTests {
         private let scratch: ScratchDirectory
@@ -90,7 +91,7 @@ extension MigrationsSuite {
 
         @Test func asksNothingWithoutAnInstallOrARelease() throws {
             #expect(choice(on: .stable) == nil)
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: preferences.defaults) == nil)
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: preferences.defaults) == nil)
             try write("hello.tcext/Contents/Info.plist")
             #expect(choice(on: .stable) == nil)
             try install("linear")
@@ -101,21 +102,24 @@ extension MigrationsSuite {
         func confirmedRemovalKeepsItsScopeAcrossRelaunch(syncEnabled: Bool) throws {
             try install("linear")
             let defaults = preferences.defaults
-            let content = try #require(choice(on: .stable)).content
-            LegacyExtensionChoice.confirmRemoval(
-                in: defaults, includingICloud: syncEnabled, covering: content)
+            let caches = scratch.url.appending(path: "Caches")
+            _ = try #require(choice(on: .stable)).remove(
+                defaults: defaults, support: support, caches: caches, temporary: caches,
+                includingICloud: syncEnabled)
             defaults.set(!syncEnabled, forKey: "iCloudSyncEnabled")
 
             let reopened = try #require(UserDefaults(suiteName: preferences.name))
-            let expected: LegacyExtensionChoice.Removal = syncEnabled ? .localAndICloud : .local
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: reopened) == expected)
+            let expected: LegacyExtensionChoice.Removal? = syncEnabled ? .localAndICloud : nil
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: reopened) == expected)
             #expect(choice(on: .stable) == nil)
             #expect(choice(on: .beta) == nil)
         }
 
-        @Test func aConfirmationWithoutAScopeOnlyCoversThisMac() {
+        @Test func aConfirmationFromAnEarlierBuildIsNotConsent() throws {
+            try install("linear")
             preferences.defaults.set(true, forKey: "legacyExtensionRemovalConfirmed")
-            #expect(LegacyExtensionChoice.confirmedRemoval(in: preferences.defaults) == .local)
+            #expect(choice(on: .stable) != nil)
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: preferences.defaults) == nil)
         }
     }
 }

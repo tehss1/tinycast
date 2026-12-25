@@ -35,6 +35,29 @@ enum LegacyExtensionMigration {
         return found
     }
 
+    /// The values behind `userContent` that can change under the same name.
+    static func stamps(in defaults: UserDefaults) -> [String: String] {
+        var found: [String: String] = [:]
+        for (key, value) in defaults.dictionaryRepresentation() where isChoice(key) {
+            found[key] = stamp(of: value)
+        }
+        for (key, value) in defaults.dictionary(forKey: aliases) ?? [:] where isEntry(key) {
+            found["\(aliases)/\(key)"] = stamp(of: value)
+        }
+        return found
+    }
+
+    /// Dictionaries have no order of their own, so equal values need their keys sorted to compare.
+    private static func stamp(of value: Any) -> String {
+        switch value {
+        case let value as Data: value.base64EncodedString()
+        case let value as [Any]: "[\(value.map { stamp(of: $0) }.joined(separator: ","))]"
+        case let value as [String: Any]:
+            "{\(value.keys.sorted().map { "\($0):\(stamp(of: value[$0] ?? ""))" }.joined(separator: ","))}"
+        default: "\(value)"
+        }
+    }
+
     private static func isBlank(_ value: Any) -> Bool {
         switch value {
         case let value as [Any]: value.isEmpty

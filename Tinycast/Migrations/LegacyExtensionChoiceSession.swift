@@ -2,11 +2,11 @@ import AppKit
 import OSLog
 import SwiftUI
 
-/// Runs instead of `TinycastApp`, so nothing has touched the extensions it asks about yet.
+/// Runs instead of `TinycastApp`, so no store has opened what it asks about, before or during a cleanup.
 @MainActor
 final class LegacyExtensionChoiceSession {
     private static let logger = Logger(subsystem: "com.tinycast", category: "ExtensionCleanup")
-    private let choice: LegacyExtensionChoice
+    private var choice: LegacyExtensionChoice
     private let settings = AppSettings()
     private let appName = Bundle.main.appDisplayName
     private lazy var progress = MessageHUDController(
@@ -17,8 +17,8 @@ final class LegacyExtensionChoiceSession {
     private var panel: DialogPanel?
     private var onChoose: ((Int) -> Void)?
     private var restoreTask: Task<Void, Never>?
-    private lazy var rows = choice.installs.map {
-        LegacyExtensionChoiceView.Row(title: $0.title, image: $0.icon.flatMap(NSImage.init(contentsOf:)))
+    private var rows: [LegacyExtensionChoiceView.Row] {
+        choice.installs.map { .init(title: $0.title, image: $0.icon.flatMap(NSImage.init(contentsOf:))) }
     }
 
     private init(choice: LegacyExtensionChoice) {
@@ -143,9 +143,31 @@ final class LegacyExtensionChoiceSession {
     }
 
     private func remove() {
-        LegacyExtensionChoice.confirmRemoval(
-            in: .standard, includingICloud: settings.iCloudSyncEnabled, covering: choice.content)
-        relaunch()
+        let outcome = choice.remove(
+            defaults: .standard, support: AppPaths.applicationSupport(), caches: AppPaths.caches(),
+            temporary: FileManager.default.temporaryDirectory, includingICloud: settings.iCloudSyncEnabled)
+        switch outcome {
+        case .removed:
+            relaunch()
+        case .changed(let found):
+            choice = found
+            ask()
+        case .incomplete(let left):
+            choice = left
+            reportLeftovers()
+        }
+    }
+
+    /// Leads back to the question, where Quit and Keep still work if the item can never be deleted.
+    private func reportLeftovers() {
+        let name = choice.content.min() ?? ""
+        Self.logger.error("Legacy extension items left after a cleanup: \(self.choice.content.count)")
+        present(
+            DialogRequest(
+                title: String(localized: "Couldn’t Delete “\(name)”"), message: nil, symbol: "trash",
+                tone: .danger, actions: [DialogAction(title: String(localized: "Back"), role: .cancel)],
+                defaultIndex: 0, cancelIndex: 0)
+        ) { [weak self] _ in self?.ask() }
     }
 
     private func relaunch() {

@@ -2,13 +2,44 @@ import Foundation
 
 /// The question a build without the old extension runtime asks before its cleanup deletes anything.
 struct LegacyExtensionChoice: Sendable {
-    enum Removal: Int, Sendable {
-        case local = 1, localAndICloud
+    enum Removal: Sendable {
+        case local, localAndICloud
     }
 
-    private static let removalConfirmedKey = "legacyExtensionRemovalConfirmed"
-    private static let coveredContentKey = "legacyExtensionRemovalContent"
-    private static let cloudRemovalKey = "legacyExtensionCloudRemovalConfirmed"
+    /// What one Remove click led to.
+    enum Outcome {
+        /// Nothing the question covers is left.
+        case removed
+        /// Something appeared or changed since the question, so nothing was deleted.
+        case changed(LegacyExtensionChoice)
+        /// The cleanup ran once, and this is still there.
+        case incomplete(LegacyExtensionChoice)
+    }
+
+    /// What was there when asking, down to each file, so a later addition or replacement shows.
+    private struct Snapshot: Sendable {
+        let content: Set<String>
+        let stamps: [String: String]
+
+        init(defaults: UserDefaults, support: URL, caches: URL?) {
+            content = LegacyExtensionMigration.userContent(in: defaults)
+                .union(LegacyExtensionFiles.userContent(in: support, caches: caches))
+            stamps = LegacyExtensionMigration.stamps(in: defaults)
+                .merging(LegacyExtensionFiles.stamps(in: support, caches: caches)) { $1 }
+        }
+
+        /// Whatever is gone since then needs no answer.
+        func isCovered(by asked: Snapshot) -> Bool {
+            content.isSubset(of: asked.content) && stamps.allSatisfy { asked.stamps[$0.key] == $0.value }
+        }
+    }
+
+    /// Answers earlier builds saved for a later launch to act on. Never read, only discarded.
+    private static let retiredAnswerKeys = [
+        "legacyExtensionRemovalConfirmed", "legacyExtensionRemovalContent",
+        "legacyExtensionCloudRemovalConfirmed"
+    ]
+    private static let cloudRemovalKey = "legacyExtensionCloudRemovalConsent"
     /// Native extensions are due by then, so the kept release resumes update checks.
     static let updateChecksResume = DateComponents(
         calendar: Calendar(identifier: .gregorian), timeZone: .gmt, year: 2027, month: 2, day: 1
@@ -16,8 +47,8 @@ struct LegacyExtensionChoice: Sendable {
 
     /// Empty when only old data, settings or shortcuts are left.
     let installs: [LegacyExtensionFiles.Install]
-    /// Everything found when asking, which is all a Remove answer covers.
-    let content: Set<String>
+    private let snapshot: Snapshot
+    private let channel: ReleaseChannel
     /// The newest release on this channel that still runs them.
     let release: AvailableRelease
     let diskImage: URL
@@ -27,17 +58,20 @@ struct LegacyExtensionChoice: Sendable {
         architecture: ReleaseArchitecture = .current
     ) {
         guard let version = Self.lastVersion(on: channel) else { return nil }
-        let content = Self.userContent(defaults: defaults, support: support, caches: caches)
-        guard !content.isSubset(of: Self.coveredContent(in: defaults)) else { return nil }
+        // Read before what the dialog lists, so anything newer than this is not covered.
+        let snapshot = Snapshot(defaults: defaults, support: support, caches: caches)
+        guard !snapshot.content.isEmpty else { return nil }
         let tag = "v\(version)"
         let assets = URL(string: "https://github.com/\(ReleaseFeed.repository)/releases/download/\(tag)")!
-        // The plain archive may hold only Apple silicon, so Intel asks for the universal one.
+        // The plain archive holds only Apple silicon. No universal one was published for this version,
+        // so keeping on Intel fails and changes nothing.
         let archive =
             switch architecture {
             case .appleSilicon: "Tinycast-\(version).zip"
             case .intel: "Tinycast-Universal-\(version).zip"
             }
-        self.content = content
+        self.snapshot = snapshot
+        self.channel = channel
         installs = LegacyExtensionFiles.installs(in: support)
         release = AvailableRelease(
             version: version, tag: tag, assetURL: assets.appending(path: archive), assetSize: 0,
@@ -45,62 +79,44 @@ struct LegacyExtensionChoice: Sendable {
         diskImage = assets.appending(path: "Tinycast-\(version).dmg")
     }
 
-    static func confirmedRemoval(in defaults: UserDefaults) -> Removal? {
-        Removal(rawValue: defaults.integer(forKey: removalConfirmedKey))
-    }
-
-    /// Enabling sync later must never widen the choice shown in the dialog.
-    static func confirmRemoval(
-        in defaults: UserDefaults, includingICloud: Bool, covering content: Set<String> = []
-    ) {
-        let removal: Removal = includingICloud ? .localAndICloud : .local
-        defaults.set(content.sorted(), forKey: coveredContentKey)
-        defaults.set(includingICloud, forKey: cloudRemovalKey)
-        defaults.set(removal.rawValue, forKey: removalConfirmedKey)
-    }
+    /// Everything found when asking, by name.
+    var content: Set<String> { snapshot.content }
 
     /// The iCloud part of the last answer. Sync acts on it long after the local cleanup is done.
     static func confirmedCloudRemoval(in defaults: UserDefaults) -> Removal? {
         defaults.bool(forKey: cloudRemovalKey) ? .localAndICloud : nil
     }
 
-    private static func coveredContent(in defaults: UserDefaults) -> Set<String> {
-        guard confirmedRemoval(in: defaults) != nil else { return [] }
-        return Set(defaults.stringArray(forKey: coveredContentKey) ?? [])
-    }
-
-    private static func userContent(defaults: UserDefaults, support: URL, caches: URL?) -> Set<String> {
-        LegacyExtensionMigration.userContent(in: defaults)
-            .union(LegacyExtensionFiles.userContent(in: support, caches: caches))
-    }
-
-    /// Returns the question this launch has to ask. Otherwise finishes a confirmed cleanup, before
-    /// anything else opens the data; with no answer, or in a development build, deletes nothing.
-    @MainActor
+    /// Returns the question this launch has to ask. It deletes nothing itself, whatever was answered
+    /// before: only `remove`, called from the dialog, does.
     static func prepareLaunch(
-        defaults: UserDefaults, support: URL, caches: URL, temporary: URL, channel: ReleaseChannel
+        defaults: UserDefaults, support: URL, caches: URL, channel: ReleaseChannel
     ) -> LegacyExtensionChoice? {
         guard channel != .development else { return nil }
-        if let choice = LegacyExtensionChoice(
-            defaults: defaults, support: support, caches: caches, channel: channel)
-        {
-            return choice
+        for key in retiredAnswerKeys { defaults.removeObject(forKey: key) }
+        return LegacyExtensionChoice(defaults: defaults, support: support, caches: caches, channel: channel)
+    }
+
+    /// The one cleanup a Remove click allows, over in this call. Nothing local is saved, so a crash,
+    /// a failed deletion or an extension put back later always leads to a new question.
+    @MainActor
+    func remove(
+        defaults: UserDefaults, support: URL, caches: URL, temporary: URL, includingICloud: Bool
+    ) -> Outcome {
+        let current = { [channel] in
+            LegacyExtensionChoice(defaults: defaults, support: support, caches: caches, channel: channel)
         }
-        guard confirmedRemoval(in: defaults) != nil else { return nil }
+        if let found = current(), !found.snapshot.isCovered(by: snapshot) { return .changed(found) }
+
+        // An earlier iCloud answer must not outlive this one.
+        defaults.removeObject(forKey: Self.cloudRemovalKey)
         LegacyExtensionMigration.removePreferences(from: defaults)
         LegacyExtensionSync.removeDeferred(in: support)
         LegacyExtensionFiles.remove(in: support, caches: caches, temporary: temporary)
-
-        let left = userContent(defaults: defaults, support: support, caches: caches)
-        if left.isEmpty {
-            // One answer covers one cleanup, so extensions put back later get a new question.
-            defaults.removeObject(forKey: removalConfirmedKey)
-            defaults.removeObject(forKey: coveredContentKey)
-        } else {
-            // Retried at the next launch without asking again, for these items only.
-            defaults.set(left.intersection(coveredContent(in: defaults)).sorted(), forKey: coveredContentKey)
-        }
-        return nil
+        if let left = current() { return .incomplete(left) }
+        // Enabling sync later must never widen the choice shown in the dialog.
+        if includingICloud { defaults.set(true, forKey: Self.cloudRemovalKey) }
+        return .removed
     }
 
     /// Stable names this fork's own last release with the old runtime. It never shipped a beta, so

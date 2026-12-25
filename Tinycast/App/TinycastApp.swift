@@ -17,7 +17,6 @@ enum TinycastLaunch {
             SettingsApp.main()
         } else if let choice = LegacyExtensionChoice.prepareLaunch(
             defaults: .standard, support: AppPaths.applicationSupport(), caches: AppPaths.caches(),
-            temporary: FileManager.default.temporaryDirectory,
             channel: ReleaseChannel(bundleID: Bundle.main.bundleIdentifier))
         {
             LegacyExtensionChoiceSession.run(choice)
