@@ -16,9 +16,9 @@ final class MCPOAuthListener {
         state: String, issuer: String, requiresIssuer: Bool, timeout: Duration = .seconds(300)
     ) async throws {
         guard result == nil else { throw CancellationError() }
-        let listener = try NetworkListener(
-            using: .parameters { TCP() }
-                .localEndpoint(.hostPort(host: .ipv4(.loopback), port: 4962)))
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: 4962)
+        let listener = try NWListener(using: parameters)
         listener.newConnectionLimit = 16
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -28,7 +28,7 @@ final class MCPOAuthListener {
                     do {
                         try await withThrowingTaskGroup(of: Void.self) { group in
                             group.addTask { [weak self] in
-                                try await self?.run(
+                                await self?.run(
                                     listener, state: state, issuer: issuer, requiresIssuer: requiresIssuer)
                             }
                             group.addTask {
@@ -76,32 +76,55 @@ final class MCPOAuthListener {
         task?.cancel()
     }
 
+    /// Returns only once the port is free. `NetworkListener.run` returns while its socket is still
+    /// closing and never reports `.cancelled`, so this uses `NWListener`, which reports it afterwards.
     private func run(
-        _ listener: NetworkListener<TCP>, state: String, issuer: String, requiresIssuer: Bool
-    ) async throws {
-        try await listener.onStateUpdate { [weak self] _, status in
-            switch status {
-            case .ready:
-                self?.ready?.resume()
-                self?.ready = nil
-            case .waiting, .failed:
-                self?.finish(.failure(MCPOAuth.Failure.listenerUnavailable))
-            default: break
+        _ listener: NWListener, state: String, issuer: String, requiresIssuer: Bool
+    ) async {
+        let (states, stateFeed) = AsyncStream.makeStream(of: NWListener.State.self)
+        listener.stateUpdateHandler = { status in
+            stateFeed.yield(status)
+            if status == .cancelled { stateFeed.finish() }
+        }
+        let (connections, connectionFeed) = AsyncStream.makeStream(of: NWConnection.self)
+        listener.newConnectionHandler = { connectionFeed.yield($0) }
+        // Unstructured, so cancelling the sign-in does not stop it before `.cancelled` arrives.
+        let released = Task { [weak self] in
+            for await status in states { self?.listenerChanged(to: status) }
+        }
+        listener.start(queue: .main)
+        await withDiscardingTaskGroup { group in
+            for await connection in connections {
+                group.addTask { [weak self] in
+                    await self?.receive(
+                        connection, state: state, issuer: issuer, requiresIssuer: requiresIssuer)
+                }
             }
-        }.run { [weak self] connection in
-            await self?.receive(connection, state: state, issuer: issuer, requiresIssuer: requiresIssuer)
+        }
+        listener.cancel()
+        await released.value
+    }
+
+    private func listenerChanged(to status: NWListener.State) {
+        switch status {
+        case .ready:
+            ready?.resume()
+            ready = nil
+        case .waiting, .failed:
+            finish(.failure(MCPOAuth.Failure.listenerUnavailable))
+        default: break
         }
     }
 
     private func read(
-        _ connection: NetworkConnection<TCP>, state: String, issuer: String, requiresIssuer: Bool
+        _ connection: NWConnection, state: String, issuer: String, requiresIssuer: Bool
     ) async throws {
         var bytes = Data()
         while bytes.count < 8192 {
-            let message = try await connection.receive(atLeast: 1, atMost: 8192 - bytes.count)
+            let message = try await connection.receive(atMost: 8192 - bytes.count)
             bytes.append(message.content)
             if bytes.range(of: Data("\r\n\r\n".utf8)) != nil { break }
-            if message.metadata.endOfStream { return }
+            if message.endOfStream { return }
         }
         guard !accepted else { return }
         guard let request = String(bytes: bytes, encoding: .utf8), request.contains("\r\n\r\n") else {
@@ -131,7 +154,7 @@ final class MCPOAuthListener {
             + "Connection: close\r\nContent-Length: \(page.utf8.count)\r\n\r\n\(page)"
         if outcome != nil { self.accepted = true }
         do {
-            try await connection.send(Data(response.utf8), endOfStream: true)
+            try await connection.sendFinal(Data(response.utf8))
         } catch {
             if let outcome { self.finish(outcome) }
             throw error
@@ -140,8 +163,10 @@ final class MCPOAuthListener {
     }
 
     private func receive(
-        _ connection: NetworkConnection<TCP>, state: String, issuer: String, requiresIssuer: Bool
+        _ connection: NWConnection, state: String, issuer: String, requiresIssuer: Bool
     ) async {
+        connection.start(queue: .main)
+        defer { connection.cancel() }
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { [weak self] in
@@ -160,5 +185,41 @@ private extension Result where Success == String, Failure == Error {
     var failure: Error? {
         if case .failure(let error) = self { return error }
         return nil
+    }
+}
+
+private extension NWConnection {
+    func receive(atMost limit: Int) async throws -> (content: Data, endOfStream: Bool) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                receive(minimumIncompleteLength: 1, maximumLength: limit) { content, _, ended, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: (content ?? Data(), ended))
+                    }
+                }
+            }
+        } onCancel: {
+            cancel()
+        }
+    }
+
+    func sendFinal(_ content: Data) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                send(
+                    content: content, contentContext: .finalMessage, isComplete: true,
+                    completion: .contentProcessed { error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    })
+            }
+        } onCancel: {
+            cancel()
+        }
     }
 }

@@ -70,6 +70,35 @@ extension MCPSuite {
             await next.close()
         }
 
+        /// The next sign-in binds the port as soon as `close()` returns, so it must already be free.
+        @Test func closingReturnsOnlyOnceThePortIsFree() async throws {
+            for _ in 0..<500 {
+                let listener = MCPOAuthListener()
+                try await listener.start(
+                    state: "expected", issuer: "https://auth.test", requiresIssuer: false)
+                await listener.close()
+                try #require(bindCallbackPort() == 0, "close() returned while the port was still held")
+            }
+        }
+
+        /// Binds and releases the port the way a new listener would, returning `errno` on failure.
+        private func bindCallbackPort() -> Int32 {
+            let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+            defer { close(descriptor) }
+            var reuse: Int32 = 1
+            setsockopt(
+                descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = in_port_t(4962).bigEndian
+            address.sin_addr.s_addr = in_addr_t(0x7F00_0001).bigEndian
+            let length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let status = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(descriptor, $0, length) }
+            }
+            return status == 0 ? 0 : errno
+        }
+
         private func callback(_ query: String) async throws -> HTTPURLResponse {
             let url = try #require(URL(string: MCPOAuthListener.redirectURI + query))
             return try await MCPOAuthHTTP.send(URLRequest(url: url)).1
