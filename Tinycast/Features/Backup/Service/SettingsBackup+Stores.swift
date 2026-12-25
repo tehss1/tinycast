@@ -170,11 +170,12 @@ extension SettingsBackup {
             summary.favorites += keys.count
         }
         if hiddenLauncherItems != nil || hiddenLauncherKinds != nil {
-            let items = LegacyExtensionMigration.keepingCurrent(
-                hiddenLauncherItems ?? Array(core.visibility.hiddenItemKeys))
-            let kinds = (hiddenLauncherKinds ?? Array(core.visibility.disabledKinds)).filter {
-                $0 != "extensionCommand"
-            }
+            let items =
+                hiddenLauncherItems.map { LegacyExtensionMigration.keepingCurrent($0) }
+                ?? Array(core.visibility.hiddenItemKeys)
+            let kinds =
+                hiddenLauncherKinds.map { kinds in kinds.filter { $0 != "extensionCommand" } }
+                ?? Array(core.visibility.disabledKinds)
             core.visibility.replace(hiddenItems: items, disabledKinds: kinds)
             summary.hiddenItems += items.count
         }

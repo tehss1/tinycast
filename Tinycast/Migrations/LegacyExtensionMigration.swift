@@ -1,10 +1,55 @@
 import Foundation
 
 enum LegacyExtensionMigration {
-    private static let retiredDefaults: Set<String> = [
-        "extensionsShowInLauncher", "extensionPackageManager", "extensionCustomSearchPaths",
-        "extensionAppearances", "boundExtensionCommandEntryIDs", "raycastBackupNoticeAcknowledged"
+    /// Switches and app bookkeeping: a cleanup clears them, but they never prompt for one.
+    private static let retiredFlags: Set<String> = [
+        "extensionsShowInLauncher", "extensionPackageManager", "raycastBackupNoticeAcknowledged"
     ]
+    /// What the user made.
+    private static let retiredChoices: Set<String> = [
+        "extensionCustomSearchPaths", "extensionAppearances", "boundExtensionCommandEntryIDs"
+    ]
+    private static let launcherLists = ["favoriteApps", "hiddenLauncherItems"]
+    private static let aliases = "launcherAliases"
+
+    private static func isChoice(_ key: String) -> Bool {
+        retiredChoices.contains(key) || key.hasPrefix("hotkey.extensionCommand.extension:")
+    }
+
+    private static func isFlag(_ key: String) -> Bool {
+        retiredFlags.contains(key) || (key.hasPrefix("NSStatusItem ") && key.contains(" extension:"))
+    }
+
+    /// Names what the user made that `removePreferences` would delete.
+    static func userContent(in defaults: UserDefaults) -> Set<String> {
+        var found = Set(
+            defaults.dictionaryRepresentation().compactMap { key, value in
+                isChoice(key) && !isBlank(value) ? key : nil
+            })
+        for list in launcherLists {
+            let entries = (defaults.stringArray(forKey: list) ?? []).filter(isEntry)
+            found.formUnion(entries.map { "\(list)/\($0)" })
+        }
+        let named = (defaults.dictionary(forKey: aliases) ?? [:]).keys.filter(isEntry)
+        found.formUnion(named.map { "\(aliases)/\($0)" })
+        return found
+    }
+
+    private static func isBlank(_ value: Any) -> Bool {
+        switch value {
+        case let value as [Any]: value.isEmpty
+        case let value as [String: Any]: value.isEmpty
+        case let value as String: value.isEmpty
+        case let value as Data: isBlank(value)
+        default: false
+        }
+    }
+
+    /// The old stores left an empty JSON table behind once nothing was in it.
+    static func isBlank(_ data: Data) -> Bool {
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["", "{}", "[]"].contains(text)
+    }
 
     static func isEntry(_ key: String) -> Bool {
         key.hasPrefix("extension:")
@@ -20,17 +65,14 @@ enum LegacyExtensionMigration {
 
     static func removePreferences(from defaults: UserDefaults) {
         for key in defaults.dictionaryRepresentation().keys
-        where retiredDefaults.contains(key) || key.hasPrefix("hotkey.extensionCommand.extension:")
-            || (key.hasPrefix("NSStatusItem ") && key.contains(" extension:"))
-        {
+        where isChoice(key) || isFlag(key) {
             defaults.removeObject(forKey: key)
         }
-        for key in ["favoriteApps", "hiddenLauncherItems"] {
+        for key in launcherLists {
             removeValues(from: defaults, key: key, matching: isEntry)
         }
-        if let aliases = defaults.dictionary(forKey: "launcherAliases"), aliases.keys.contains(where: isEntry)
-        {
-            defaults.set(keepingCurrent(aliases), forKey: "launcherAliases")
+        if let named = defaults.dictionary(forKey: aliases), named.keys.contains(where: isEntry) {
+            defaults.set(keepingCurrent(named), forKey: aliases)
         }
         removeValues(from: defaults, key: "hiddenLauncherKinds") { $0 == "extensionCommand" }
         for key in ["iCloudSyncDisabledCategories", "iCloudSyncOptedInCategories"] {
@@ -45,6 +87,7 @@ enum LegacyExtensionMigration {
         defaults.set(values.filter { !matches($0) }, forKey: key)
     }
 
+    /// Drops the retired switches from what an import reads; the file itself keeps them.
     static func cleanedSettings(_ data: Data) -> Data? {
         guard var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             var section = root["extensions"] as? [String: Any]

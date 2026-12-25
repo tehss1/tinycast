@@ -101,7 +101,9 @@ extension MigrationsSuite {
         func confirmedRemovalKeepsItsScopeAcrossRelaunch(syncEnabled: Bool) throws {
             try install("linear")
             let defaults = preferences.defaults
-            LegacyExtensionChoice.confirmRemoval(in: defaults, includingICloud: syncEnabled)
+            let content = try #require(choice(on: .stable)).content
+            LegacyExtensionChoice.confirmRemoval(
+                in: defaults, includingICloud: syncEnabled, covering: content)
             defaults.set(!syncEnabled, forKey: "iCloudSyncEnabled")
 
             let reopened = try #require(UserDefaults(suiteName: preferences.name))

@@ -79,7 +79,8 @@ extension MigrationsSuite {
             try original.write(to: file)
             let repository = SettingsFileRepository(fileURL: file, bindings: [])
             repository.start(importing: true)
-            let data = try Data(contentsOf: file)
+            #expect(try Data(contentsOf: file) == original)
+            let data = try #require(LegacyExtensionMigration.cleanedSettings(original))
             let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
             #expect(json["extensions"] as? [String: String] == ["future": "keep"])
             #expect(json["other"] as? [String: Bool] == ["enabled": true])
@@ -92,18 +93,18 @@ extension MigrationsSuite {
             #expect(parsed.issues.isEmpty && parsed.values.isEmpty)
         }
 
-        @Test func removesExpiredAndLiveHistoryFromDiskInOneWrite() async throws {
+        @Test func openingTheRankingLeavesOldHistoryOnDisk() async throws {
             let scratch = try ScratchDirectory("extension-ranking")
             let url = scratch.url.appending(path: "ranking.json")
             let live = LauncherVisit(anchor: .distantFuture, openedAt: .now, searchTerms: ["city"])
             let expired = LauncherVisit(anchor: .distantPast, openedAt: .distantPast, searchTerms: [])
-            try JSONEncoder().encode([retired: expired, "extension:other/run": live, native: live]).write(
-                to: url)
+            let original = try JSONEncoder().encode(
+                [retired: expired, "extension:other/run": live, native: live])
+            try original.write(to: url)
             let ranking = LauncherRankingStore(fileURL: url)
-            #expect(ranking.visits == [native: live])
+            #expect(ranking.visits == ["extension:other/run": live, native: live])
             await ranking.flush()
-            let stored = try JSONDecoder().decode([String: LauncherVisit].self, from: Data(contentsOf: url))
-            #expect(stored == [native: live])
+            #expect(try Data(contentsOf: url) == original)
         }
     }
 }

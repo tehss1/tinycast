@@ -13,21 +13,139 @@ enum LegacyExtensionFiles {
         let scripts: Set<String>
     }
 
+    /// An install in the order a retry needs: everything else goes before the script and manifest.
+    private struct Plan {
+        let details: Manifest
+        let manifest: URL
+        let script: URL?
+        let others: [URL]
+    }
+
+    /// What `remove` does with a child of `extensions/`. Detection reads it too, so they agree.
+    private enum Child {
+        case kept, finderMetadata, link, unrecognized, unreadable
+        case install(Plan)
+    }
+
+    private enum Kind {
+        case missing, unreadable, directory, file, link, other
+    }
+
     private static let logger = Logger(subsystem: "com.tinycast", category: "ExtensionCleanup")
+    private static let dataNames = [
+        "extension-data", "extension-support", "extension-commands.json", "extension-versions.json"
+    ]
+    private static let finderMetadata = ".DS_Store"
 
     /// The installs `remove` would delete, sorted for display.
     static func installs(in support: URL) -> [Install] {
         let root = support.appending(path: "extensions")
-        guard type(of: root) == .typeDirectory else { return [] }
+        guard kind(of: root) == .directory else { return [] }
         return contents(of: root)
             .compactMap { folder in
-                guard folder.pathExtension.lowercased() != "tcext", type(of: folder) == .typeDirectory,
-                    let manifest = readManifest(
-                        at: folder.appending(path: "package.json"), folder: folder.lastPathComponent)
-                else { return nil }
-                return Install(title: manifest.title, icon: manifest.icon.flatMap { icon($0, in: folder) })
+                guard case .install(let plan) = child(folder) else { return nil }
+                return Install(
+                    title: plan.details.title, icon: plan.details.icon.flatMap { icon($0, in: folder) })
             }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    /// Names the user content `remove` would delete, and every location it cannot rule out.
+    static func userContent(in support: URL, caches: URL?) -> Set<String> {
+        var found: Set<String> = []
+        switch kind(of: support) {
+        case .directory:
+            for name in dataNames { found.formUnion(savedData(name, in: support)) }
+            found.formUnion(installContent(in: support.appending(path: "extensions")))
+            let sync = support.appending(path: "CloudSync")
+            switch kind(of: sync) {
+            case .directory:
+                let deferred = sync.appending(path: "Deferred")
+                if kind(of: deferred) != .link {
+                    found.formUnion(syncContent(in: deferred, label: "CloudSync/Deferred"))
+                    found.formUnion(deferredContent(in: sync.appending(path: "state.json")))
+                }
+            case .unreadable: found.insert("CloudSync")
+            default: break
+            }
+            found.formUnion(rankingContent(at: support.appending(path: rankingName)))
+        case .unreadable: found.insert("Application Support")
+        default: break
+        }
+        if let caches {
+            switch kind(of: caches) {
+            case .directory:
+                found.formUnion(
+                    syncContent(in: caches.appending(path: "CloudSync"), label: "Caches/CloudSync"))
+            case .unreadable: found.insert("Caches")
+            default: break
+            }
+        }
+        return found
+    }
+
+    private static func savedData(_ name: String, in support: URL) -> [String] {
+        let item = support.appending(path: name)
+        switch kind(of: item) {
+        case .missing: return []
+        case .unreadable, .link, .other: return [name]
+        case .file:
+            guard let data = try? Data(contentsOf: item) else { return [name] }
+            return LegacyExtensionMigration.isBlank(data) ? [] : [name]
+        case .directory:
+            guard let children = listing(of: item) else { return [name] }
+            return children.filter { !isBlank($0) }.map { "\(name)/\($0.lastPathComponent)" }
+        }
+    }
+
+    /// The old runtime made an empty folder for every extension it ran.
+    private static func isBlank(_ item: URL) -> Bool {
+        if item.lastPathComponent == finderMetadata { return true }
+        guard kind(of: item) == .directory, let children = listing(of: item) else { return false }
+        return children.allSatisfy { $0.lastPathComponent == finderMetadata }
+    }
+
+    private static func installContent(in root: URL) -> [String] {
+        switch kind(of: root) {
+        case .missing, .file, .other: return []
+        case .unreadable, .link: return ["extensions"]
+        case .directory:
+            guard let children = listing(of: root) else { return ["extensions"] }
+            return children.compactMap { url -> String? in
+                switch child(url) {
+                case .kept, .finderMetadata, .unrecognized: return nil
+                case .link, .unreadable, .install: return "extensions/\(url.lastPathComponent)"
+                }
+            }
+        }
+    }
+
+    private static func syncContent(in directory: URL, label: String) -> [String] {
+        switch kind(of: directory) {
+        case .missing, .file, .link, .other: return []
+        case .unreadable: return [label]
+        case .directory:
+            guard let files = listing(of: directory) else { return [label] }
+            return files.compactMap { file -> String? in
+                let name = file.lastPathComponent
+                guard LegacyExtensionSync.isRecord(name), !LegacyExtensionSync.isSwitch(name),
+                    [.file, .unreadable].contains(kind(of: file))
+                else { return nil }
+                return "\(label)/\(name)"
+            }
+        }
+    }
+
+    /// Only the index names the entry behind a shortcut's hash.
+    private static func deferredContent(in index: URL) -> [String] {
+        guard kind(of: index) != .missing else { return [] }
+        guard let data = try? Data(contentsOf: index) else { return ["CloudSync/state.json"] }
+        guard let state = try? JSONDecoder().decode(CloudSyncStateStore.State.self, from: data) else {
+            return []
+        }
+        return LegacyExtensionSync.deferredNames(in: state)
+            .filter { !LegacyExtensionSync.isSwitch($0) && state.deferred[$0]?.isDeletion == false }
+            .map { "CloudSync/Deferred/\($0)" }
     }
 
     /// Icons usually live in `assets/`, but a few manifests point at the extension's root.
@@ -36,13 +154,11 @@ enum LegacyExtensionFiles {
             .first { type(of: $0) == .typeRegular }
     }
 
+    /// Only a confirmed cleanup calls this, before any store opens what it deletes.
     static func remove(in support: URL, caches: URL, temporary: URL) {
         if type(of: support) == .typeDirectory {
-            for name in [
-                "extension-data", "extension-support", "extension-commands.json", "extension-versions.json"
-            ] {
-                removeItem(support.appending(path: name))
-            }
+            for name in dataNames { removeItem(support.appending(path: name)) }
+            removeRanking(at: support.appending(path: rankingName))
             removeInstalls(in: support.appending(path: "extensions"))
             // A deferred payload reaches disk before its entry in state.json.
             let sync = support.appending(path: "CloudSync")
@@ -76,37 +192,59 @@ enum LegacyExtensionFiles {
             return
         }
         guard type(of: directory) == .typeDirectory else { return }
-        // On a case-insensitive volume this can also be the native Extensions directory.
-        for child in contents(of: directory) where child.pathExtension.lowercased() != "tcext" {
-            if type(of: child) == .typeSymbolicLink || child.lastPathComponent == ".DS_Store" {
-                removeItem(child)
-            } else if type(of: child) == .typeDirectory {
-                removeInstall(in: child)
-                removeIfEmpty(child)
+        for url in contents(of: directory) {
+            switch child(url) {
+            case .kept: break
+            case .finderMetadata, .link: removeItem(url)
+            case .unrecognized, .unreadable: removeIfEmpty(url)
+            case .install(let plan):
+                removeInstall(plan)
+                removeIfEmpty(url)
             }
         }
         removeIfEmpty(directory)
     }
 
-    private static func removeInstall(in directory: URL) {
-        let files = contents(of: directory)
-        guard let manifest = files.first(where: { $0.lastPathComponent == "package.json" }),
-            let scripts = readManifest(at: manifest, folder: directory.lastPathComponent)?.scripts
-        else { return }
-
+    private static func child(_ url: URL) -> Child {
+        // On a case-insensitive volume the root can also be the native Extensions directory.
+        guard url.pathExtension.lowercased() != "tcext" else { return .kept }
+        let found = kind(of: url)
+        if found == .link { return .link }
+        if url.lastPathComponent == finderMetadata { return .finderMetadata }
+        if found == .unreadable { return .unreadable }
+        guard found == .directory else { return .kept }
+        guard let files = listing(of: url) else { return .unreadable }
+        guard let manifest = files.first(where: { $0.lastPathComponent == "package.json" }) else {
+            return .unrecognized
+        }
+        let state = kind(of: manifest)
+        if state == .unreadable
+            || (state == .file && !FileManager.default.isReadableFile(atPath: manifest.path))
+        {
+            return .unreadable
+        }
+        guard let details = readManifest(at: manifest, folder: url.lastPathComponent) else {
+            return .unrecognized
+        }
         // A retry needs the manifest and one compiled command until all other files are gone.
-        if files.count > 1 {
-            guard
-                let script = files.first(where: {
-                    scripts.contains($0.lastPathComponent) && type(of: $0) == .typeRegular
-                })
-            else { return }
-            for file in files where file != manifest && file != script {
-                guard removeItem(file) else { return }
-            }
+        let script = files.first {
+            details.scripts.contains($0.lastPathComponent) && type(of: $0) == .typeRegular
+        }
+        guard script != nil || files.count == 1 else { return .unrecognized }
+        return .install(
+            Plan(
+                details: details, manifest: manifest, script: script,
+                others: files.filter { $0 != manifest && $0 != script }))
+    }
+
+    private static func removeInstall(_ plan: Plan) {
+        for file in plan.others {
+            guard removeItem(file) else { return }
+        }
+        if let script = plan.script {
             guard removeItem(script) else { return }
         }
-        removeItem(manifest)
+        removeItem(plan.manifest)
     }
 
     private static func readManifest(at manifest: URL, folder: String) -> Manifest? {
@@ -146,14 +284,61 @@ enum LegacyExtensionFiles {
         return attributes?[.type] as? FileAttributeType
     }
 
+    /// Unlike `type(of:)`, tells a missing item from one that cannot be inspected.
+    private static func kind(of url: URL) -> Kind {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            return errno == ENOENT || errno == ENOTDIR ? .missing : .unreadable
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR: return .directory
+        case S_IFREG: return .file
+        case S_IFLNK: return .link
+        default: return .other
+        }
+    }
+
     private static func contents(of directory: URL) -> [URL] {
         guard type(of: directory) == .typeDirectory else { return [] }
+        return listing(of: directory) ?? []
+    }
+
+    /// Nil when the directory cannot be listed.
+    private static func listing(of directory: URL) -> [URL]? {
         do {
             return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         } catch {
             logger.error("Cannot list legacy extension files: \(error.localizedDescription)")
-            return []
+            return nil
         }
+    }
+
+    // MARK: Launcher learning
+
+    private static let rankingName = "launcher-ranking.json"
+
+    private static func rankingContent(at file: URL) -> [String] {
+        guard kind(of: file) != .missing else { return [] }
+        guard let data = try? Data(contentsOf: file) else { return [rankingName] }
+        return visits(in: data).keys
+            .filter { LegacyExtensionMigration.isEntry($0) }
+            .map { "\(rankingName)/\($0)" }
+    }
+
+    private static func removeRanking(at file: URL) {
+        guard let data = try? Data(contentsOf: file) else { return }
+        let stored = visits(in: data)
+        let current = LegacyExtensionMigration.keepingCurrent(stored)
+        guard current.count != stored.count else { return }
+        do {
+            try JSONEncoder().encode(current).write(to: file, options: .atomic)
+        } catch {
+            logger.error("Cannot clean the launcher ranking: \(error.localizedDescription)")
+        }
+    }
+
+    private static func visits(in data: Data) -> [String: LauncherVisit] {
+        (try? JSONDecoder().decode([String: LauncherVisit].self, from: data)) ?? [:]
     }
 
     @discardableResult

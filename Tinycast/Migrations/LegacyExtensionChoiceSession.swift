@@ -37,32 +37,74 @@ final class LegacyExtensionChoiceSession {
 
     private var version: String { choice.release.version.description }
 
+    private struct Wording {
+        let title: String
+        let message: String
+        let keep: String
+        let remove: String
+        let keepAction: String
+        let removeAction: String
+    }
+
+    private var extensionsWording: Wording {
+        Wording(
+            title: String(localized: "Keep your Raycast extensions?"),
+            message: String(
+                localized: """
+                    Sorry, this version of \(appName) can’t run them. I’m building native Tinycast \
+                    extensions that are more secure and use less memory.
+                    """),
+            keep: String(
+                localized: """
+                    Keep them to stay on version \(version) until native Tinycast extensions arrive.
+                    """),
+            remove: settings.iCloudSyncEnabled
+                ? String(localized: "Remove them to delete them and their data from this Mac and iCloud.")
+                : String(localized: "Remove them to delete them and their data from this Mac."),
+            keepAction: String(localized: "Keep Extensions"),
+            removeAction: String(localized: "Remove Extensions"))
+    }
+
+    /// For data, settings or shortcuts whose extensions are gone or cannot be recognized.
+    private var leftoversWording: Wording {
+        Wording(
+            title: String(localized: "Keep your old Raycast extension data?"),
+            message: String(
+                localized: """
+                    Sorry, this version of \(appName) can’t use it. I’m building native Tinycast \
+                    extensions that are more secure and use less memory.
+                    """),
+            keep: String(
+                localized: "Keep it to stay on version \(version) until native Tinycast extensions arrive."),
+            remove: settings.iCloudSyncEnabled
+                ? String(
+                    localized: """
+                        Remove it to delete old extension data, settings and shortcuts from this Mac \
+                        and iCloud.
+                        """)
+                : String(
+                    localized: """
+                        Remove it to delete old extension data, settings and shortcuts from this Mac.
+                        """),
+            keepAction: String(localized: "Keep Data"),
+            removeAction: String(localized: "Remove Data"))
+    }
+
     private func ask() {
-        let keep = String(
-            localized: "Keep them to stay on version \(version) until native Tinycast extensions arrive.")
-        let remove =
-            settings.iCloudSyncEnabled
-            ? String(localized: "Remove them to delete them and their data from this Mac and iCloud.")
-            : String(localized: "Remove them to delete them and their data from this Mac.")
+        let wording = choice.installs.isEmpty ? leftoversWording : extensionsWording
         present(
             DialogRequest(
-                title: String(localized: "Keep your Raycast extensions?"),
-                message: String(
-                    localized: """
-                        Sorry, this version of \(appName) can’t run them. I’m building native Tinycast \
-                        extensions that are more secure and use less memory.
-                        """),
-                symbol: "puzzlepiece.extension",
+                title: wording.title, message: wording.message, symbol: "puzzlepiece.extension",
                 actions: [
-                    DialogAction(title: String(localized: "Keep Extensions")),
-                    DialogAction(title: String(localized: "Remove Extensions"), role: .destructive),
+                    DialogAction(title: wording.keepAction),
+                    DialogAction(title: wording.removeAction, role: .destructive),
                     DialogAction(title: String(localized: "Quit"), role: .cancel)
                 ],
                 defaultIndex: 0, cancelIndex: 2),
             rows: rows,
             notes: [
-                .init(symbol: "arrow.uturn.backward", text: keep),
-                .init(symbol: "trash", text: remove)
+                .init(symbol: "arrow.uturn.backward", text: wording.keep),
+                .init(symbol: "trash", text: wording.remove)
             ]
         ) { [weak self] index in
             switch index {
@@ -101,7 +143,8 @@ final class LegacyExtensionChoiceSession {
     }
 
     private func remove() {
-        LegacyExtensionChoice.confirmRemoval(in: .standard, includingICloud: settings.iCloudSyncEnabled)
+        LegacyExtensionChoice.confirmRemoval(
+            in: .standard, includingICloud: settings.iCloudSyncEnabled, covering: choice.content)
         relaunch()
     }
 

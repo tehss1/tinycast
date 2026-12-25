@@ -1,0 +1,354 @@
+import Foundation
+import Testing
+
+@testable import Tinycast
+
+extension MigrationsSuite {
+    /// What each launch asks and deletes, over scratch folders and preferences.
+    @MainActor
+    @Suite("Legacy Extension Launch")
+    struct LegacyExtensionLaunchTests {
+        private nonisolated static let command = "extension:weather/show"
+        private nonisolated static let native = "extension-command:weather/show"
+        private nonisolated static let syncedInstall = "extensions.0123456789abcdef0123456789abcdef01234567"
+        private nonisolated static let syncedSwitch = SyncSourceID.settings.recordName(
+            for: "extensions.showInLauncher")
+
+        /// Paths of leftovers no recognized extension explains.
+        private nonisolated static let leftoverFiles = [
+            "Support/extension-data/orphan.json",
+            "Support/extension-support/orphan/cache/file",
+            "Support/extension-commands.json",
+            "Support/extension-versions.json",
+            "Support/CloudSync/Deferred/\(syncedInstall)",
+            "Caches/CloudSync/\(syncedInstall)"
+        ]
+        private nonisolated static let leftoverChoices = [
+            "hotkey.extensionCommand.\(command)", "boundExtensionCommandEntryIDs",
+            "extensionCustomSearchPaths", "extensionAppearances", "favoriteApps", "hiddenLauncherItems",
+            "launcherAliases"
+        ]
+
+        private let scratch: ScratchDirectory
+        private let preferences: ScratchDefaults
+        private let support: URL
+        private let caches: URL
+        private let files = FileManager.default
+        private var defaults: UserDefaults { preferences.defaults }
+
+        init() throws {
+            scratch = try ScratchDirectory("extension-launch")
+            preferences = try ScratchDefaults("extension-launch")
+            support = scratch.url.appending(path: "Support")
+            caches = scratch.url.appending(path: "Caches")
+            for folder in [support, caches] {
+                try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+        }
+
+        private func launch(_ channel: ReleaseChannel = .stable) -> LegacyExtensionChoice? {
+            LegacyExtensionChoice.prepareLaunch(
+                defaults: defaults, support: support, caches: caches,
+                temporary: scratch.url.appending(path: "Temp"), channel: channel)
+        }
+
+        private func remove(_ choice: LegacyExtensionChoice, includingICloud: Bool = false) {
+            LegacyExtensionChoice.confirmRemoval(
+                in: defaults, includingICloud: includingICloud, covering: choice.content)
+        }
+
+        @discardableResult
+        private func write(_ path: String, _ contents: String = "fixture") throws -> URL {
+            let file = scratch.url.appending(path: path)
+            try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: file)
+            return file
+        }
+
+        private func install(_ name: String = "weather") throws {
+            try write(
+                "Support/extensions/\(name)/package.json",
+                #"{"name":"\#(name)","commands":[{"name":"show","title":"Show"}]}"#)
+            try write("Support/extensions/\(name)/show.js")
+        }
+
+        private func choose(_ key: String) {
+            switch key {
+            case "launcherAliases": defaults.set([Self.command: "w"], forKey: key)
+            case "extensionAppearances": defaults.set(Data(#"{"weather":{}}"#.utf8), forKey: key)
+            case let key where key.hasPrefix("hotkey."): defaults.set("binding", forKey: key)
+            default: defaults.set([Self.command], forKey: key)
+            }
+        }
+
+        private func exists(_ path: String) -> Bool {
+            files.fileExists(atPath: scratch.url.appending(path: path).path)
+        }
+
+        private func setPermissions(_ mode: Int, _ path: String) throws {
+            try files.setAttributes(
+                [.posixPermissions: mode], ofItemAtPath: scratch.url.appending(path: path).path)
+        }
+
+        // MARK: Asking first
+
+        @Test(arguments: leftoverFiles)
+        func aLeftoverFileAsksBeforeItIsDeleted(path: String) throws {
+            try write(path)
+            for _ in 0..<2 {
+                let choice = try #require(launch())
+                #expect(choice.installs.isEmpty)
+                #expect(exists(path))
+            }
+
+            remove(try #require(launch()))
+            #expect(launch() == nil)
+            #expect(!exists(path))
+            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
+        }
+
+        @Test(arguments: leftoverChoices)
+        func aLeftoverChoiceAsksBeforeItIsDeleted(key: String) throws {
+            choose(key)
+            for _ in 0..<2 {
+                #expect(launch() != nil)
+                #expect(!LegacyExtensionMigration.userContent(in: defaults).isEmpty)
+            }
+
+            remove(try #require(launch()))
+            #expect(launch() == nil)
+            #expect(LegacyExtensionMigration.userContent(in: defaults).isEmpty)
+        }
+
+        @Test func launcherLearningAsksBeforeItIsDeleted() throws {
+            let visit = LauncherVisit(anchor: .distantFuture, openedAt: .now, searchTerms: ["city"])
+            let file = support.appending(path: "launcher-ranking.json")
+            try JSONEncoder().encode([Self.command: visit, Self.native: visit]).write(to: file)
+            remove(try #require(launch()))
+            #expect(launch() == nil)
+            let stored = try JSONDecoder().decode([String: LauncherVisit].self, from: Data(contentsOf: file))
+            #expect(stored == [Self.native: visit])
+        }
+
+        @Test func aDeferredShortcutAsksBeforeItIsDeleted() throws {
+            let sync = support.appending(path: "CloudSync")
+            let name = SyncSourceID.launcherShortcuts.recordName(for: Self.command)
+            let note = SyncSourceID.notes.recordName(for: "project")
+            let store = CloudSyncStateStore(directory: sync)
+            store.deferArrival(name, key: Self.command, payload: Data("old".utf8))
+            store.deferArrival(note, key: "project", payload: Data("note".utf8))
+            store.flush()
+
+            let choice = try #require(launch())
+            #expect(choice.content == ["CloudSync/Deferred/\(name)"])
+            #expect(exists("Support/CloudSync/Deferred/\(name)"))
+            remove(choice)
+            #expect(launch() == nil)
+            #expect(!exists("Support/CloudSync/Deferred/\(name)"))
+            #expect(exists("Support/CloudSync/Deferred/\(note)"))
+            #expect(Set(CloudSyncStateStore(directory: sync).state.deferred.keys) == [note])
+        }
+
+        @Test func aLinkAsksAndOnlyTheLinkIsRemoved() throws {
+            let outside = try write("Outside/weather/file")
+            try files.createSymbolicLink(
+                at: support.appending(path: "extensions"),
+                withDestinationURL: scratch.url.appending(path: "Outside"))
+            remove(try #require(launch()))
+            #expect(launch() == nil)
+            #expect((try? files.attributesOfItem(atPath: support.appending(path: "extensions").path)) == nil)
+            #expect(files.fileExists(atPath: outside.path))
+        }
+
+        // MARK: Nothing to ask about
+
+        @Test func switchesAndEmptyFoldersNeitherAskNorChange() throws {
+            for key in ["extensionsShowInLauncher", "raycastBackupNoticeAcknowledged"] {
+                defaults.set(true, forKey: key)
+            }
+            defaults.set("npm", forKey: "extensionPackageManager")
+            defaults.set(["extensionCommand"], forKey: "hiddenLauncherKinds")
+            defaults.set(["extensions"], forKey: "iCloudSyncDisabledCategories")
+            defaults.set([String](), forKey: "boundExtensionCommandEntryIDs")
+            defaults.set(Data("{}".utf8), forKey: "extensionAppearances")
+            defaults.set([Self.native, "app"], forKey: "favoriteApps")
+            try write("Support/extensions/.DS_Store")
+            try write("Support/extension-data/.DS_Store")
+            try write("Support/extension-commands.json", "{}")
+            try write("Support/CloudSync/Deferred/\(Self.syncedSwitch)")
+            try files.createDirectory(
+                at: support.appending(path: "extension-support/weather"), withIntermediateDirectories: true)
+
+            #expect(launch() == nil)
+            #expect(defaults.bool(forKey: "extensionsShowInLauncher"))
+            #expect(defaults.bool(forKey: "raycastBackupNoticeAcknowledged"))
+            #expect(defaults.string(forKey: "extensionPackageManager") == "npm")
+            #expect(defaults.stringArray(forKey: "hiddenLauncherKinds") == ["extensionCommand"])
+            #expect(defaults.stringArray(forKey: "iCloudSyncDisabledCategories") == ["extensions"])
+            #expect(exists("Support/extensions/.DS_Store"))
+            #expect(exists("Support/extension-commands.json"))
+            #expect(exists("Support/extension-support/weather"))
+            #expect(exists("Support/CloudSync/Deferred/\(Self.syncedSwitch)"))
+        }
+
+        @Test func aFreshMacIsNeverAsked() {
+            #expect(launch() == nil)
+            #expect(launch(.beta) == nil)
+        }
+
+        @Test func developmentBuildsNeitherAskNorDelete() throws {
+            try install()
+            for path in Self.leftoverFiles { try write(path) }
+            for key in Self.leftoverChoices { choose(key) }
+            let choices = LegacyExtensionMigration.userContent(in: defaults)
+            // Not even an answer left in the shared folders lets one clean up.
+            LegacyExtensionChoice.confirmRemoval(in: defaults, includingICloud: true)
+
+            #expect(launch(.development) == nil)
+            #expect(exists("Support/extensions/weather/show.js"))
+            for path in Self.leftoverFiles { #expect(exists(path)) }
+            #expect(LegacyExtensionMigration.userContent(in: defaults) == choices)
+        }
+
+        // MARK: One answer, one cleanup
+
+        @Test func anExtensionPutBackAfterRemoveAsksAgain() throws {
+            try install()
+            remove(try #require(launch()))
+            #expect(launch() == nil)
+            #expect(!exists("Support/extensions"))
+            #expect(launch() == nil)
+
+            try install()
+            let choice = try #require(launch())
+            #expect(choice.installs.map(\.title) == ["weather"])
+            #expect(exists("Support/extensions/weather/show.js"))
+        }
+
+        @Test func anInterruptedCleanupFinishesWithoutAskingAgain() throws {
+            try install()
+            try write("Support/extension-data/weather.json")
+            remove(try #require(launch()))
+            // The crash came after the script went but before the manifest or the data did.
+            try files.removeItem(at: support.appending(path: "extensions/weather/show.js"))
+
+            #expect(launch() == nil)
+            #expect(!exists("Support/extensions"))
+            #expect(!exists("Support/extension-data"))
+            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
+        }
+
+        @Test func aFailedDeletionKeepsItsAnswerForThoseItemsOnly() throws {
+            let folder = "Support/extension-support/weather"
+            try write("\(folder)/file")
+            try write("Support/extension-data/weather.json")
+            try setPermissions(0o555, folder)
+            defer { try? setPermissions(0o755, folder) }
+            remove(try #require(launch()))
+
+            for _ in 0..<2 {
+                #expect(launch() == nil)
+                #expect(exists("\(folder)/file"))
+                #expect(!exists("Support/extension-data"))
+                #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == .local)
+            }
+
+            // The first pass finished with this data, so its return needs an answer of its own.
+            try write("Support/extension-data/weather.json")
+            #expect(launch() != nil)
+            #expect(exists("Support/extension-data/weather.json"))
+            try files.removeItem(at: support.appending(path: "extension-data"))
+
+            try setPermissions(0o755, folder)
+            #expect(launch() == nil)
+            #expect(!exists(folder))
+            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
+        }
+
+        @Test func contentAddedAfterTheAnswerIsNotSweptByIt() throws {
+            try install()
+            remove(try #require(launch()))
+            try install("github")
+            let choice = try #require(launch())
+            #expect(choice.installs.map(\.title) == ["github", "weather"])
+            #expect(exists("Support/extensions/weather/show.js"))
+            #expect(exists("Support/extensions/github/show.js"))
+        }
+
+        @Test func anAnswerFromAnEarlierBuildCoversNothing() throws {
+            try install()
+            defaults.set(2, forKey: "legacyExtensionRemovalConfirmed")
+            #expect(launch() != nil)
+            #expect(exists("Support/extensions/weather/show.js"))
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+        }
+
+        // MARK: Unreadable locations
+
+        @Test(arguments: [
+            "Support", "Support/extensions", "Support/extensions/weather", "Support/extension-data",
+            "Support/extension-support", "Support/CloudSync", "Support/CloudSync/Deferred", "Caches/CloudSync"
+        ])
+        func anUnlistableFolderAsks(path: String) throws {
+            try files.createDirectory(
+                at: scratch.url.appending(path: path), withIntermediateDirectories: true)
+            if path == "Support/CloudSync" { try write("Support/CloudSync/state.json", "{}") }
+            try setPermissions(0o000, path)
+            defer { try? setPermissions(0o755, path) }
+            let choice = try #require(launch())
+            #expect(choice.installs.isEmpty)
+            #expect(exists(path))
+        }
+
+        @Test(arguments: [
+            "Support/extensions/weather/package.json", "Support/extension-commands.json",
+            "Support/launcher-ranking.json", "Support/CloudSync/state.json"
+        ])
+        func anUnreadableFileAsks(path: String) throws {
+            try write(path, "{}")
+            try setPermissions(0o000, path)
+            defer { try? setPermissions(0o644, path) }
+            #expect(launch() != nil)
+            #expect(exists(path))
+        }
+
+        // MARK: iCloud
+
+        @Test func aLocalAnswerNeverReachesICloud() throws {
+            try install()
+            remove(try #require(launch()))
+            #expect(launch() == nil)
+            defaults.set(true, forKey: "iCloudSyncEnabled")
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+        }
+
+        @Test func anICloudAnswerOutlivesTheLocalCleanupUntilALocalOne() throws {
+            try install()
+            remove(try #require(launch()), includingICloud: true)
+            #expect(launch() == nil)
+            #expect(LegacyExtensionChoice.confirmedRemoval(in: defaults) == nil)
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == .localAndICloud)
+
+            // iCloud consent never stands in for the question about this Mac.
+            try install()
+            remove(try #require(launch()))
+            #expect(LegacyExtensionChoice.confirmedCloudRemoval(in: defaults) == nil)
+        }
+
+        @Test func forgettingSyncKeepsWhatOldExtensionsSynced() throws {
+            let sync = support.appending(path: "CloudSync")
+            let name = SyncSourceID.launcherShortcuts.recordName(for: Self.command)
+            let note = SyncSourceID.notes.recordName(for: "project")
+            try write("Support/CloudSync/Deferred/\(Self.syncedInstall)")
+            let store = CloudSyncStateStore(directory: sync)
+            store.deferArrival(name, key: Self.command, payload: Data("old".utf8))
+            store.deferArrival(note, key: "project", payload: Data("note".utf8))
+            store.reset()
+            store.flush()
+            #expect(exists("Support/CloudSync/Deferred/\(Self.syncedInstall)"))
+            #expect(exists("Support/CloudSync/Deferred/\(name)"))
+            #expect(!exists("Support/CloudSync/Deferred/\(note)"))
+            #expect(Set(store.state.deferred.keys) == [name])
+        }
+    }
+}

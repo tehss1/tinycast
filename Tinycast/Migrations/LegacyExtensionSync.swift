@@ -26,6 +26,9 @@ enum LegacyExtensionSync {
         }
     }
 
+    /// A synced switch rather than something the user made.
+    static func isSwitch(_ name: String) -> Bool { name == setting }
+
     static func isRecord(_ name: String, key: @autoclosure () -> String? = nil) -> Bool {
         if name.hasPrefix("extensions.") { return !name.contains("/") }
         if name == setting { return true }
@@ -45,10 +48,25 @@ enum LegacyExtensionSync {
 
     @MainActor
     static func clearDeferred(in store: CloudSyncStateStore) {
-        let names = store.state.deferred.compactMap { name, deferred in
-            isRecord(name, key: deferred.key) ? name : nil
+        store.clearDeferred(deferredNames(in: store.state))
+    }
+
+    /// Runs before the app opens its own store on the same file.
+    @MainActor
+    static func removeDeferred(in support: URL) {
+        let directory = support.appending(path: "CloudSync", directoryHint: .isDirectory)
+        // A linked folder is not Tinycast's to clean.
+        for folder in [support, directory, directory.appending(path: "Deferred")] {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: folder.path)
+            if attributes?[.type] as? FileAttributeType == .typeSymbolicLink { return }
         }
-        store.clearDeferred(names)
+        let store = CloudSyncStateStore(directory: directory)
+        clearDeferred(in: store)
+        store.flush()
+    }
+
+    static func deferredNames(in state: CloudSyncStateStore.State) -> [String] {
+        state.deferred.compactMap { name, deferred in isRecord(name, key: deferred.key) ? name : nil }
     }
 
     static func cleanFavorites(in changes: inout SyncChanges, source: SyncSourceID) -> String? {

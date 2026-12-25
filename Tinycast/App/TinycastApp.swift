@@ -15,18 +15,13 @@ enum TinycastLaunch {
         AppSettings.pinLanguage()
         if ProcessRole.current == .settings {
             SettingsApp.main()
-        } else if let choice = LegacyExtensionChoice(
-            defaults: .standard, support: AppPaths.applicationSupport(),
+        } else if let choice = LegacyExtensionChoice.prepareLaunch(
+            defaults: .standard, support: AppPaths.applicationSupport(), caches: AppPaths.caches(),
+            temporary: FileManager.default.temporaryDirectory,
             channel: ReleaseChannel(bundleID: Bundle.main.bundleIdentifier))
         {
             LegacyExtensionChoiceSession.run(choice)
         } else {
-            LegacyExtensionMigration.removePreferences(from: .standard)
-            Task.detached(priority: .utility) {
-                LegacyExtensionFiles.remove(
-                    in: AppPaths.applicationSupport(), caches: AppPaths.caches(),
-                    temporary: FileManager.default.temporaryDirectory)
-            }
             TinycastApp.main()
         }
     }

@@ -6,9 +6,10 @@ Turn it on in **Settings → iCloud Sync**. Each feature owns the source that re
 its data. `Features/CloudSync/` owns the session.
 
 During [legacy extension removal](../migrations.md#legacy-extension-removal), only a Mac where
-the user chose **Remove Extensions** with iCloud Sync on deletes old extensions, shortcuts and
-favorites from iCloud. An older Mac can uninstall a synced extension when it receives the deletion.
-A Mac that skipped the prompt or had sync off at confirmation leaves those records alone, even if
+the user chose **Remove Extensions** or **Remove Data** with iCloud Sync on deletes old extensions,
+shortcuts and favorites from iCloud. An older Mac can uninstall a synced extension when it receives
+the deletion.
+A Mac that never saw the question or had sync off at confirmation leaves those records alone, even if
 sync starts later. It keeps old commands out of its launcher and preserves their places in iCloud
 when syncing edits to other favorites.
 

@@ -45,13 +45,21 @@ bundle identifier migration.
 
 **Purpose**
 
-On the first launch of this build and every relaunch, the main app removes the earlier extension
-runtime's data for its own channel. This includes users upgrading from a build older than 0.22.0.
-The test host, Settings process and color sampler do not initiate the sweep. The file sweep logs
-deletion errors and runs again at the next launch.
+The main app removes the earlier extension runtime's data for its own channel, but only after the
+user chooses to. Upstream asks only when an installed extension is recognized and otherwise cleans up
+at every launch. This fork deliberately differs: nothing a user made is deleted without an answer.
+The test host, Settings process, color sampler and development builds never ask or clean up.
 
-A stable or beta build first asks whether to keep the old extensions when `extensions/` still
-holds an install the sweep recognizes. `LegacyExtensionChoiceSession` runs in place of
+`LegacyExtensionChoice.prepareLaunch` runs before anything opens the data. A stable or beta build asks
+when `userContent` in `LegacyExtensionFiles` or `LegacyExtensionMigration` finds something the cleanup
+would delete: a recognized install, a link, extension data or support files, saved shortcuts, aliases,
+favorites, hidden items, search paths, appearances, launcher learning, or synced payloads. A location
+that cannot be read or listed counts as found. Detection and deletion share the same lists. Switches,
+bookkeeping, empty folders and folders holding only `.DS_Store` do not ask, and stay until a
+confirmed cleanup.
+
+With no recognized install the dialog asks about old extension data and lists nothing.
+`LegacyExtensionChoiceSession` runs in place of
 `TinycastApp`, so no store, sync or cleanup touches the data before the answer. It is the one dialog
 presented outside `DialogController`. `LegacyExtensionChoiceView` builds a wide dialog from
 `DialogPanel`, `DialogSymbol` and the modal action buttons: the installs with their icons, one line
@@ -68,25 +76,30 @@ per choice, and Quit leading the actions. It stays up when another app is active
   The rewrite also drops the record naming this build as installed, which the older release would
   report as a failed update. A Check for Updates ends the pause, and a later upgrade asks again. A
   failure offers Try Again, the release's disk image or a return to the question.
-- **Remove Extensions** saves the choice in `legacyExtensionRemovalConfirmed` before relaunch.
-  With iCloud Sync on, the dialog mentions iCloud and saves `localAndICloud`. Otherwise it saves
-  `local`, even if the user turns sync on later. Both choices survive a retry.
-- **Quit** changes nothing, and the next launch asks again. Development builds never ask.
+- **Remove Extensions** or **Remove Data** saves the choice in `legacyExtensionRemovalConfirmed` and
+  what it found in `legacyExtensionRemovalContent` before relaunch. The next launch cleans up before
+  the app starts. The answer is used up once nothing is left, so extensions put back later ask again.
+  After a crash or a failed deletion it stays, limited to what remains, and the next launch retries
+  without asking. Anything the answer does not list asks first, and nothing is deleted until then.
+  An answer saved by a build that kept no list covers nothing.
+- With iCloud Sync on, the dialog mentions iCloud and also saves
+  `legacyExtensionCloudRemovalConfirmed`. Only that key lets sync delete records. It outlives the local
+  cleanup, because sync has to retry, and a later answer with sync off clears it. An answer with sync
+  off stays local even if the user turns sync on later.
+- **Quit** changes nothing, and the next launch asks again.
+
+A confirmed cleanup does the following:
 
 - Leave the local `extensionsEnabled` preference untouched. If the key is absent, the switch
   stays off by default.
-- Before any stores load, remove `extensionsShowInLauncher`,
+- Remove `extensionsShowInLauncher`,
   `extensionPackageManager`, `extensionCustomSearchPaths`, `extensionAppearances`,
   `boundExtensionCommandEntryIDs`, `raycastBackupNoticeAcknowledged`,
   `hotkey.extensionCommand.extension:*` and the old commands' `NSStatusItem` keys.
 - Strip `extension:` keys from `favoriteApps`, `hiddenLauncherItems`, `launcherAliases` and
   launcher ranking, including expired visits. Remove `extensionCommand` from `hiddenLauncherKinds`
   and `extensions` from `iCloudSyncDisabledCategories` and `iCloudSyncOptedInCategories`.
-  Filter the same launcher data on backup restore. Leave exported backup archives alone.
-- When the user has enabled the settings mirror, remove `extensions.showInLauncher` and
-  `extensions.enabled` on import and reload. Preserve unrelated fields and report invalid JSON.
-  Leave a disabled mirror alone until the user imports or replaces it.
-- Off the main thread, remove old packages under Application Support's `extensions/`. The install
+- Remove old packages under Application Support's `extensions/`. The install
   root can alias `Extensions/`. Skip native bundles, unlink symlinks without following them and
   remove the root only if empty. Match the install folder to the manifest name with `/` replaced
   by `-`. Require macOS support and a command with a name and title. Keep one matching compiled
@@ -97,7 +110,16 @@ per choice, and Quit leading the actions. It stays up when another app is active
   sync files in Caches' `CloudSync/` and Application Support's `CloudSync/Deferred/`. A payload
   can reach disk before `CloudSync/state.json` records it. A shortcut hash alone cannot identify
   a retired command, so only remove shortcuts with a matching key.
-- Drop stale local uploads and deferred payloads. Without iCloud confirmation, including on a Mac
+- Remove deferred payloads from the sync index.
+
+These apply whether or not a cleanup ran:
+
+- Backup restore filters the same launcher data from the imported copy. Leave exported backup archives
+  alone.
+- An import of the settings mirror ignores `extensions.showInLauncher` and `extensions.enabled` without
+  rewriting the file. Preserve unrelated fields and report invalid JSON.
+- Turning sync off keeps retired deferred payloads.
+- Drop stale local uploads. Without iCloud confirmation, including on a Mac
   with no installs, discard pending migration deletes and ignore retired records. Keep the old
   commands out of local favorites. Save their keys and positions in the sync state so subsequent
   edits to other favorites preserve them in iCloud.
@@ -119,28 +141,34 @@ to sync. Old clients can publish retired data again after retirement.
 
 - [ ] Delete `Tinycast/Migrations/LegacyExtensionMigration.swift`, `LegacyExtensionFiles.swift`,
   `LegacyExtensionSync.swift`, `LegacyExtensionChoice.swift`, `LegacyExtensionChoiceSession.swift` and
-  `LegacyExtensionChoiceView.swift`, plus the corresponding four suites in
+  `LegacyExtensionChoiceView.swift`, plus the corresponding five suites in
   `Tests/TinycastTests/Migrations/`. Make `DialogSymbol` in `DialogView.swift` private again.
   Remove `UpdateCheckStore.postponeChecks` and its test
   `aPostponedRecordSkipsChecksAndForgetsTheInstallUntilItsDate` in `UpdateCheckTests.swift`.
   Delete `MigrationsSuite.swift` if no other migration tests use it.
-  Remove the `LegacyExtensionChoice` branch, the `removePreferences` call and the file task from
-  `Tinycast/App/TinycastApp.swift`. The `legacyExtensionRemovalConfirmed` key stays in user
-  defaults, unread.
+  Remove the `LegacyExtensionChoice` branch from `Tinycast/App/TinycastApp.swift`. The
+  `legacyExtensionRemovalConfirmed`, `legacyExtensionRemovalContent` and
+  `legacyExtensionCloudRemovalConfirmed` keys stay in user defaults, unread.
 - [ ] Remove the keys only the choice uses from `Tinycast/Resources/Localizable.xcstrings`, after a
   search shows no other use: "Keep your Raycast extensions?", "Sorry, this version of %@ can’t run
   them. I’m building native Tinycast extensions that are more secure and use less memory.", "Keep
   Extensions", "Remove Extensions", "Quit", "Keep them to stay on version %@ until native Tinycast
   extensions arrive.", "Remove them to delete them and their data from this Mac and iCloud.",
-  "Remove them to delete them and their data from this Mac.", "Going back to %@ %@…", "Couldn’t go
+  "Remove them to delete them and their data from this Mac.", "Keep your old Raycast extension data?",
+  "Sorry, this version of %@ can’t use it. I’m building native Tinycast extensions that are more secure
+  and use less memory.", "Keep Data", "Remove Data", "Keep it to stay on version %@ until native
+  Tinycast extensions arrive.", "Remove it to delete old extension data, settings and shortcuts from
+  this Mac and iCloud.", "Remove it to delete old extension data, settings and shortcuts from this
+  Mac.", "Going back to %@ %@…", "Couldn’t go
   back to version %@" and "Download %@ %@". Keep "Try Again" and "Back", which other screens use.
-- [ ] Under `Tinycast/Features/` remove the ranking rewrite from `Launcher/Model/LauncherRankingStore.swift`,
-  the import filters from `Backup/Service/SettingsBackup+Stores.swift` and `Backup/Service/BackupApplier.swift`,
-  and the cleanup write from `Settings/Service/SettingsFileRepository.swift`. Restore ordinary parse-only
-  imports. Remove the `extensions.showInLauncher` test input in
+- [ ] Under `Tinycast/Features/` remove the import filters from
+  `Backup/Service/SettingsBackup+Stores.swift` and `Backup/Service/BackupApplier.swift`, and the
+  `cleanedSettings` call from `Settings/Service/SettingsFileRepository.swift`. Remove the
+  `extensions.showInLauncher` test input in
   `Tests/TinycastTests/Features/Settings/SettingsFileTests.swift`.
-- [ ] Under `Tinycast/Features/CloudSync/` remove the confirmation lookup and
-  `LegacyExtensionSync.clearDeferred` in `UI/CloudSyncCoordinator.swift`.
+- [ ] Under `Tinycast/Features/CloudSync/` remove the confirmation lookup in
+  `UI/CloudSyncCoordinator.swift`, and let `reset()` in `Service/CloudSyncStateStore.swift` delete the
+  whole `Deferred` folder again.
 - [ ] In `Service/CloudSyncSession.swift` remove the `legacyExtensionRemoval` init argument,
   `removeLegacyExtensions`, the catalog marker and the `LegacyExtensionSync.prepare` call, and
   restore a fixed `static let catalog` built from the sources and synced setting keys. Remove the
@@ -154,7 +182,7 @@ to sync. Old clients can publish retired data again after retirement.
 - [ ] In `CloudSync/Model/SyncLedger.swift` remove `legacyExtensionDeletes` and its decoding,
   `isEmpty`, `pendingChanges` and `didDelete` contributions, the retired entry filter,
   `deleteLegacyExtension` and `republishFavorites`. Verify the saved ledger still decodes.
-- [ ] Remove the four migration suite rows in `docs/testing.md` and "a postponed record" from its
+- [ ] Remove the five migration suite rows in `docs/testing.md` and "a postponed record" from its
   `UpdateCheckTests` row. Remove the dialog exception in `docs/ui.md`
   and the temporary paragraphs in `docs/features/{launcher,settings-file,icloud-sync,backup}.md`.
   Remove empty migration directories and move this entry to the history table with the removal SHA.
@@ -172,8 +200,8 @@ which `DialogController` uses too, and `UpdateCheckStore.cacheURL`, the store's 
 Search without case sensitivity for `LegacyExtension`, `republishFavorites`, `postponeChecks`,
 `updateChecksResume`, `remove-legacy-extensions`, `raycastBackupNoticeAcknowledged`,
 `extension-commands.json`, `extensions.showInLauncher`, `extension:` and `Raycast`. The first term
-also finds `legacyExtensionDeletes`, `legacyExtensionFavorites`, `legacyExtensionRemoval` and
-`legacyExtensionRemovalConfirmed`. Review every hit; the Raycast import feature keeps its own.
+also finds `legacyExtensionDeletes`, `legacyExtensionFavorites`, `legacyExtensionRemoval` and the three
+answer keys. Review every hit; the Raycast import feature keeps its own.
 Relaunch with a saved `CloudSync/state.json` that still holds `legacyExtensionFavorites` and
 confirm sync resumes.
 Run the full scheme and lint, then build Release. Check a fresh launch, an upgrade, a relaunch,
@@ -182,6 +210,8 @@ Choose **Keep Extensions** on one Mac and upgrade another with no local installs
 first Mac keeps its synced extensions, shortcuts and favorites after the second edits its favorites.
 Repeat with **Remove Extensions** while sync is off, then turn it on. Only removal confirmed
 with sync on should delete the extensions on the first Mac.
+Put an old extension back after **Remove Extensions** and confirm the next launch asks again. Launch
+with only old data left, choose **Quit**, and confirm it is still there.
 Confirm unrelated projects and native bundles survive. Retry with a previously locked asset
 and check a deferred payload missing from the index. In both builds, verify that
 `extensionsEnabled` stays on, off or absent across cleanup. In Tinycast Dev, change the switch
