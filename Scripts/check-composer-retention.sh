@@ -14,7 +14,13 @@ require Tinycast/Features/QuickActions/UI/QuickActionCoordinator.swift 'composer
 require Tinycast/Features/QuickActions/Service/RewriteHistoryStore.swift 'AES.GCM.open'
 require Tinycast/Features/QuickActions/Service/RewriteHistoryKey.swift 'KeychainSecretStore'
 require Tinycast/Features/Updates/Model/ReleaseFeed.swift 'fallbackRepository = "tehss1/tinycast"'
-require project.yml 'TINYCAST_UPDATE_REPOSITORY: "tehss1/tinycast"'
+project=Tinycast.xcodeproj/project.pbxproj
+require "$project" 'TINYCAST_UPDATE_REPOSITORY = tehss1/tinycast;'
+# Each configuration sets its own feed, so one that slipped back upstream must fail too.
+if grep -F 'TINYCAST_UPDATE_REPOSITORY = ' "$project" | grep -Fvq '= tehss1/tinycast;'; then
+    echo "::error::Composer retention check failed: $project points a configuration at another update feed"
+    exit 1
+fi
 
 if [ -n "${1:-}" ]; then
     deleted="$(git diff --name-only --diff-filter=D "$1" HEAD -- Tinycast/Features/QuickActions)"

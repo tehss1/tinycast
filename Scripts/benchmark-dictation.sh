@@ -12,7 +12,8 @@ binary=$(mktemp /tmp/tinycast-dictation-benchmark.XXXXXX)
 trap 'rm -f "$binary"' EXIT
 swiftc -O -swift-version 6 -target "$(uname -m)-apple-macos26.0" \
     "$repo/Tests/DictationPerformanceTests.swift" \
-    "$repo/Tinycast/Platform/ProcessExit.swift" \
-    "$repo/Tinycast/Features/Dictation/Model/DictationModel.swift" \
-    "$repo/Tinycast/Features/Dictation/Service/DictationWire.swift" -o "$binary"
+    "$repo/Tinycast/Platform/Processes/ProcessExit.swift" \
+    "$repo/Sources/ProcessIO/PipeFraming.swift" \
+    "$repo/Sources/DictationCore/DictationModel.swift" \
+    "$repo/Sources/DictationCore/DictationWire.swift" -o "$binary"
 "$binary" "$1" "$helper" "$models" "${4:-all}"

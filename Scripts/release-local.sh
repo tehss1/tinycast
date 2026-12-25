@@ -383,7 +383,7 @@ PY
         -derivedDataPath "$derived" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
         CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$signing_sha1" \
         OTHER_CODE_SIGN_FLAGS="--timestamp=none --keychain $keychain" \
-        PRODUCT_NAME="$DISPLAY_NAME" TINYCAST_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+        TINYCAST_PRODUCT_NAME="$DISPLAY_NAME" TINYCAST_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
         TINYCAST_UPDATE_REPOSITORY="$FORK_REPO" MARKETING_VERSION="$full_version" \
         CURRENT_PROJECT_VERSION="$BUILD_NUMBER" build > "$SCRATCH/release.log" 2>&1; then
         show_log "$SCRATCH/release.log"
@@ -559,7 +559,6 @@ main() {
     START_BRANCH="$(git branch --show-current)"
     with_network_retry git fetch --quiet --tags origin
     select_xcode
-    command -v xcodegen >/dev/null || die "xcodegen not found: brew install xcodegen"
     security find-identity -v -p codesigning | grep -q "\"$IDENTITY\"" ||
         die "'$IDENTITY' is not in the keychain (docs/signing.md)"
     $DRY_RUN && echo "Dry run: nothing will be pushed or published."
@@ -634,15 +633,6 @@ main() {
     SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/tinycast-release.XXXXXX")"
     SCRATCH="$(cd "$SCRATCH" && pwd -P)"
     echo "Scratch directory: $SCRATCH"
-
-    step "Checking the generated Xcode project is committed"
-    xcodegen generate --quiet
-    if ! git diff --quiet -- Tinycast.xcodeproj; then
-        git diff --stat -- Tinycast.xcodeproj >&2
-        git checkout -- Tinycast.xcodeproj
-        die "Tinycast.xcodeproj differs from what project.yml generates"
-    fi
-    echo "✓ Tinycast.xcodeproj matches project.yml"
 
     step "Checking Composer retention and release fixtures"
     run_interruptible 0 "" ./Tests/release-pipeline-test.sh
@@ -721,7 +711,7 @@ main() {
         ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
         CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$IDENTITY" \
         OTHER_CODE_SIGN_FLAGS="--timestamp=none" \
-        PRODUCT_NAME="$DISPLAY_NAME" TINYCAST_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+        TINYCAST_PRODUCT_NAME="$DISPLAY_NAME" TINYCAST_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
         TINYCAST_UPDATE_REPOSITORY="$FORK_REPO" \
         MARKETING_VERSION="$full_version" CURRENT_PROJECT_VERSION="$build_number" \
         build; then

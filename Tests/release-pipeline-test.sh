@@ -52,7 +52,8 @@ touch "$scratch/clean.log"
 mkdir -p "$scratch/repo/Scripts"
 cp "$root/Scripts/check-composer-retention.sh" "$scratch/repo/Scripts/"
 cp -R "$root/Tinycast" "$scratch/repo/"
-cp "$root/project.yml" "$scratch/repo/"
+mkdir -p "$scratch/repo/Tinycast.xcodeproj"
+cp "$root/Tinycast.xcodeproj/project.pbxproj" "$scratch/repo/Tinycast.xcodeproj/"
 git -C "$scratch/repo" init -q
 # Git 2.54 repacks in the background after a commit, racing the cleanup trap's rm -rf.
 git -C "$scratch/repo" config maintenance.auto false
@@ -76,7 +77,7 @@ if grep -Eiq 'handoff|notarytool|sign-update' "$root/.github/workflows/release.y
     echo "The fork release pipeline must not build or publish a handoff or notarize" >&2
     exit 1
 fi
-if grep -q 'TinycastHandoff:' "$root/project.yml" || grep -q TINYCAST_LEGACY_BUNDLE_IDENTIFIER "$root/project.yml"; then
+if grep -q 'TinycastHandoff:' "$root/Tinycast.xcodeproj/project.pbxproj" || grep -q TINYCAST_LEGACY_BUNDLE_IDENTIFIER "$root/Tinycast.xcodeproj/project.pbxproj"; then
     echo "The fork project must not build a handoff or configure a legacy identity" >&2
     exit 1
 fi
@@ -186,7 +187,7 @@ esac
 STUB
 printf '#!/bin/bash\necho arm64\n' > "$fixture/bin/lipo"
 printf '#!/bin/bash\necho '\''"Tinycast Self-Signed"'\''\n' > "$fixture/bin/security"
-for command in xcodegen diskutil ditto; do
+for command in diskutil ditto; do
     printf '#!/bin/bash\nexit 0\n' > "$fixture/bin/$command"
 done
 chmod +x "$fixture/bin/"* "$fixture/Scripts/"* "$fixture/Tests/"*
@@ -639,7 +640,7 @@ case "${0##*/}" in
         shift 8
         test "$1 $2 $3 $4" = "ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=$MINI_SIGNING_SHA1"
         test "$5" = "OTHER_CODE_SIGN_FLAGS=--timestamp=none --keychain $TINYCAST_SIGNING_KEYCHAIN"
-        test "$6 $7 $8" = 'PRODUCT_NAME=Tinycast TINYCAST_BUNDLE_IDENTIFIER=com.tinycast.app TINYCAST_UPDATE_REPOSITORY=tehss1/tinycast'
+        test "$6 $7 $8" = 'TINYCAST_PRODUCT_NAME=Tinycast TINYCAST_BUNDLE_IDENTIFIER=com.tinycast.app TINYCAST_UPDATE_REPOSITORY=tehss1/tinycast'
         test "$9" = "MARKETING_VERSION=$MINI_BASE_VERSION-composer.$MINI_BUILD"
         test "${10}" = "CURRENT_PROJECT_VERSION=$MINI_BUILD"
         test "${11}" = build

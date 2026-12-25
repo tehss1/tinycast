@@ -6,7 +6,7 @@ the signing identity itself is in [signing.md](signing.md).
 ## Packaging a DMG locally
 
 ```sh
-./Scripts/build-dmg.sh            # -> build/Tinycast-<version>.dmg (version from project.yml)
+./Scripts/build-dmg.sh            # -> build/Tinycast-<version>.dmg (version from the app bundle)
 ./Scripts/build-dmg.sh 0.5.7      # -> build/Tinycast-0.5.7.dmg
 ```
 
@@ -59,7 +59,7 @@ Removing that line would reintroduce exactly those three problems. See
 ## Pull request review
 
 `.github/workflows/verify.yml` runs the complete harness suite on pull requests and pushes to `main`.
-It also regenerates the Xcode project, checks Composer retention, builds Debug without signing,
+It also checks Composer retention, builds Debug without signing,
 runs lint and checks model imports. Release runs must pass the same verification before accessing
 signing secrets. CodeRabbit also reviews every PR against `.coderabbit.yaml`: it runs SwiftLint with
 `.swiftlint.yml`, annotates the diff, and applies the pre-merge checks. CI is a backstop, so run the
@@ -81,12 +81,9 @@ the **Actions** tab (`Release` → **Run workflow**) and picks:
   releases ship the version as-is; fork stable releases add the Composer suffix described below.
 - **version**: base semver, e.g. `0.2.0`.
 
-Its first step is `Scripts/check-migrations.sh`: a migration that a stable release already shipped
-stops the run until it is deleted ([migrations.md](migrations.md)). The check reads tags and history,
-so the checkout fetches every commit without blobs.
-
-It builds on a `macos-26` runner with the newest released Xcode 27 and publishes a GitHub Release
-tagged `v<full-version>` with a versioned DMG and zip asset, marked prerelease for beta. On success
+The workflow builds on a `macos-26` runner with the newest released Xcode 27. It checks the remote
+for an existing tag or release before signing. It publishes a GitHub Release tagged
+`v<full-version>` with a versioned DMG and zip asset, marked prerelease for beta. On success
 it also announces the release on Discord. A stable run also dispatches the Website workflow, because
 the site reads the latest version and the [changelog](https://tinycast.dev/changelog/) from GitHub at
 build time.
@@ -148,7 +145,7 @@ retain bundle, version, architecture, signature and downloaded-repository checks
 
 Set `Config/composer-base-version` to the upstream release’s base version when merging a new stable tag.
 The server release controller reads that file from the build commit. Match `MARKETING_VERSION` in
-`project.yml` for local builds and regenerate the Xcode project.
+every configuration of `Tinycast.xcodeproj` for local builds.
 
 Publish a stable fork release using the base version of the official release it includes. The fork
 adds `-composer.<N>` automatically (incremented by the server release controller or
@@ -196,8 +193,9 @@ two steps before the release: `./Scripts/deploy-cloudkit-schema.sh iCloud.<bundl
 into Development, then **Deploy Schema Changes** in the CloudKit Console takes it to Production
 ([icloud-sync.md](features/icloud-sync.md#cloudkit)).
 
-Channel builds override `TINYCAST_BUNDLE_IDENTIFIER`, not the target-wide `PRODUCT_BUNDLE_IDENTIFIER`.
-The Dictation helper derives its own identifier with a `.dictation` suffix; signature verification
+Channel builds set `TINYCAST_PRODUCT_NAME` and `TINYCAST_BUNDLE_IDENTIFIER`. Only the app target uses
+the channel name. A global `PRODUCT_NAME` override makes both Swift packages emit the same object file.
+The Dictation helper derives its own identifier with a `.dictation` suffix. Signature verification
 checks that its bundle and signing identifiers agree and remain distinct from the main app.
 
 ### Release notes
@@ -233,6 +231,7 @@ The fork retains `com.tinycast.app`, `com.tinycast.app.beta` and `com.tinycast.a
 handoff app or zip and runs no bundle identifier migration; see [migrations.md](migrations.md). Its
 updater trusts the running copy's designated requirement, so preserving the identifier and self-signed
 leaf certificate preserves the update chain and macOS permission identity.
+
 ### Homebrew casks
 
 `tinycast` and `tinycast@beta` are in [homebrew/cask](https://github.com/Homebrew/homebrew-cask),

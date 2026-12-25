@@ -37,18 +37,7 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_PATH/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Install validation tools
-        run: brew install xcodegen swiftlint
-
-      - name: Regenerate the Xcode project
-        run: xcodegen generate
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: generated-project
-          path: Tinycast.xcodeproj/project.pbxproj
-
-      - name: Check generated project is committed
-        run: git diff --exit-code -- Tinycast.xcodeproj
+        run: brew install swiftlint
 
       - name: Check Composer retention and release fixtures
         run: ./Tests/release-pipeline-test.sh
@@ -56,7 +45,7 @@ jobs:
       - name: Run test suite
         env:
           # The headless runner renders these bitmap fixtures blank.
-          TINYCAST_TEST_SKIP: FormInputTests
+          TINYCAST_TEST_SKIP: DesignSystemSuite/FormInputTests
           TINYCAST_TEST_DERIVED_DATA: ${{ runner.temp }}/TestDerivedData
           TMPDIR: ${{ runner.temp }}
           TMP: ${{ runner.temp }}

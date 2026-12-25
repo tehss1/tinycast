@@ -7,7 +7,8 @@ enum RewriteHistoryKey {
         uuid: (
             0x6B, 0x1E, 0x90, 0x4C, 0x2F, 0xA3, 0x4D, 0x71,
             0x8C, 0x05, 0xE7, 0x3A, 0x9D, 0x62, 0xB4, 0x18
-        ))
+        )
+    ).uuidString
 
     static func keychain(store: KeychainSecretStore = .historyKey) -> SymmetricKey? {
         lookup(store: store)?.key

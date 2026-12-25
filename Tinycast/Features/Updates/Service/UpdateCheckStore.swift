@@ -12,6 +12,7 @@ final class UpdateCheckStore {
     private static let startupDelay = Duration.seconds(30)
     /// Lets macOS coalesce the wake with other timers.
     private static let wakeTolerance = Duration.seconds(15)
+    static var cacheURL: URL { AppPaths.caches().appendingPathComponent("update-check.json") }
 
     let channel: ReleaseChannel
     let runningVersion: AppVersion?
@@ -38,7 +39,7 @@ final class UpdateCheckStore {
         channel: ReleaseChannel = ReleaseChannel(bundleID: Bundle.main.bundleIdentifier),
         runningVersion: AppVersion? = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .flatMap(AppVersion.init),
-        fileURL: URL = AppPaths.caches().appendingPathComponent("update-check.json"),
+        fileURL: URL = UpdateCheckStore.cacheURL,
         token: @escaping @Sendable () -> String? = { nil },
         fetch: (@Sendable () async -> ReleaseFeed.Response)? = nil,
         wait: @escaping @MainActor (Duration, Duration?) async throws -> Void = {
@@ -115,6 +116,12 @@ final class UpdateCheckStore {
         case .limited: return .limited
         case .unreachable: return .unreachable
         }
+    }
+
+    /// Replaces the record with one checked at `date`, so automatic checks wait until it has passed.
+    static func postponeChecks(until date: Date, in fileURL: URL = cacheURL) throws {
+        let cache = Cache(repository: ReleaseFeed.repository, lastCheckedAt: date)
+        try JSONEncoder().encode(cache).write(to: fileURL, options: .atomic)
     }
 
     func recordInstall(of version: AppVersion) {

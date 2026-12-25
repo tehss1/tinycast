@@ -57,8 +57,8 @@ run update-coordinator-test Tinycast/Features/Updates/Model/*.swift \
                            Tinycast/Features/Updates/Service/ToolRunner.swift \
                            Tinycast/Features/Updates/UI/UpdateCoordinator.swift \
                            Tinycast/Features/Updates/UI/UpdateWorkWindow.swift \
-                           Tinycast/Platform/AppPaths.swift \
-                           Tinycast/Platform/AppDisplayName.swift \
+                           Tinycast/Platform/Files/AppPaths.swift \
+                           Tinycast/Platform/Localization/AppDisplayName.swift \
                            Tests/update-coordinator-stubs.swift
 
 run rewrite-history-key-test Tinycast/Platform/KeychainSecretStore.swift \
@@ -76,25 +76,25 @@ run update-installer-test  Tinycast/Features/Updates/Model/*.swift \
 run composer-screenshot-test Tinycast/DesignSystem/Interaction/Motion.swift \
                            Tinycast/DesignSystem/Interaction/AnimatedPanel.swift \
                            Tinycast/Features/Settings/AppSettingsKey.swift \
-                           Tinycast/Features/AI/Model/AIConnection.swift \
-                           Tinycast/Features/AI/Model/AppleIntelligence.swift \
-                           Tinycast/Features/AI/Model/ChatGPTSubscription.swift \
-                           Tinycast/Features/AI/Model/InstalledAI.swift \
-                           Tinycast/Features/AI/Model/AIRequest.swift \
-                           Tinycast/Features/AI/Model/AITool.swift \
-                           Tinycast/Features/AI/Model/JSONValue.swift \
-                           Tinycast/Features/AI/Service/AIProvider.swift \
+                           Tinycast/Features/AI/Providers/Model/AIConnection.swift \
+                           Tinycast/Features/AI/Providers/Model/AppleIntelligence.swift \
+                           Tinycast/Features/AI/Providers/Model/ChatGPTSubscription.swift \
+                           Tinycast/Features/AI/Providers/Installed/Model/InstalledAI.swift \
+                           Tinycast/Features/AI/Providers/Model/AIRequest.swift \
+                           Tinycast/Features/AI/Tools/Model/AITool.swift \
+                           Tinycast/Platform/JSONValue.swift \
+                           Tinycast/Features/AI/Providers/Service/AIProvider.swift \
                            Tinycast/Features/QuickActions/Model/*.swift \
                            Tinycast/Features/QuickActions/Service/QuickActionRunner.swift \
                            Tinycast/Features/Updates/Model/UpdateWindowKind.swift \
                            Tinycast/Features/Updates/UI/UpdateWorkWindow.swift \
                            Tinycast/Features/QuickActions/UI/QuickActionPanel.swift \
-                           Tinycast/Platform/LocalizedResource.swift \
-                           Tinycast/Platform/PasteboardFiles.swift
+                           Tinycast/Platform/Localization/LocalizedResource.swift \
+                           Tinycast/Platform/Input/PasteboardFiles.swift
 
-run composer-test          Tinycast/Features/AI/Model/JSONValue.swift \
-                           Tinycast/Features/AI/Model/AITool.swift \
-                           Tinycast/Features/AI/Model/AIRequest.swift \
+run composer-test          Tinycast/Platform/JSONValue.swift \
+                           Tinycast/Features/AI/Tools/Model/AITool.swift \
+                           Tinycast/Features/AI/Providers/Model/AIRequest.swift \
                            Tinycast/Features/QuickActions/Model/BuiltInQuickAction.swift \
                            Tinycast/Features/QuickActions/Model/QuickAction.swift \
                            Tinycast/Features/QuickActions/Model/CustomQuickAction.swift \
@@ -111,7 +111,7 @@ run composer-test          Tinycast/Features/AI/Model/JSONValue.swift \
                            Tinycast/Platform/NotificationToken.swift \
                            Tinycast/Features/QuickActions/Model/TextDiffEngine.swift \
                            Tinycast/Features/QuickActions/UI/QuickActionPanelState.swift \
-                           Tinycast/Platform/LocalizedResource.swift
+                           Tinycast/Platform/Localization/LocalizedResource.swift
 
 if [ "$ran" -eq 0 ]; then
     printf 'Unknown standalone test %s\n' "$selected" >&2
