@@ -1,17 +1,27 @@
 import SwiftUI
 
-@main
+#if !SWIFT_PACKAGE
+    @main
+#endif
+@MainActor
 enum TinycastLaunch {
     static func main() {
+        if ProcessRole.current == .colorSampler { return ExtensionColorSampler.run() }
         // A test host starts no app, so no suite ever runs under its hotkeys, monitors or prefs.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
             return NSApplication.shared.run()
         }
         LaunchedExecutable.pin()
         AppSettings.pinLanguage()
-        switch ProcessRole.current {
-        case .main: TinycastApp.main()
-        case .settings: SettingsApp.main()
+        if ProcessRole.current == .settings {
+            SettingsApp.main()
+        } else if let choice = LegacyExtensionChoice.prepareLaunch(
+            defaults: .standard, support: AppPaths.applicationSupport(), caches: AppPaths.caches(),
+            channel: ReleaseChannel(bundleID: Bundle.main.bundleIdentifier))
+        {
+            LegacyExtensionChoiceSession.run(choice)
+        } else {
+            TinycastApp.main()
         }
     }
 }

@@ -36,7 +36,7 @@ struct DictationPerformanceTests {
                     FileManager.default.fileExists(atPath: directory.appending(path: $0).path)
                 })
             else {
-                throw DictationWire.Failure.notInstalled
+                throw CocoaError(.fileNoSuchFile)
             }
             let process = Process()
             let input = Pipe(), output = Pipe()
@@ -79,7 +79,7 @@ struct DictationPerformanceTests {
                         DictationWire.Response.self, from: output.fileHandleForReading,
                         maximum: DictationWire.maximumMessageBytes),
                     ready.id == request.id, ready.status == .ready
-                else { throw DictationWire.Failure.unavailable }
+                else { throw CocoaError(.fileReadCorruptFile) }
                 let loaded = ContinuousClock.now
                 try samples.withUnsafeBytes { try input.fileHandleForWriting.write(contentsOf: $0) }
                 guard
@@ -87,12 +87,12 @@ struct DictationPerformanceTests {
                         DictationWire.Response.self, from: output.fileHandleForReading,
                         maximum: DictationWire.maximumMessageBytes),
                     result.id == request.id, result.status == .result
-                else { throw DictationWire.Failure.unavailable }
+                else { throw CocoaError(.fileReadCorruptFile) }
                 let finished = ContinuousClock.now
                 monitor.cancel()
                 let peak = await monitor.value.map { "\($0 / 1_000_000) MB" } ?? "Unavailable"
                 print(
-                    "| \(model.title) | \(run) | \(seconds(started.duration(to: loaded))) s | "
+                    "| \(model.rawValue) | \(run) | \(seconds(started.duration(to: loaded))) s | "
                         + "\(seconds(loaded.duration(to: finished))) s | \(peak) |")
                 transcripts.append("Transcript (\(model.rawValue), \(run)): \(result.text)")
             }

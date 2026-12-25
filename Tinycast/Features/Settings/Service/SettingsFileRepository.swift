@@ -78,7 +78,8 @@ final class SettingsFileRepository {
 
     private func apply(_ data: Data) -> [SettingsFileIssue] {
         do {
-            let parsed = try SettingsFileFormat.parse(data)
+            let parsed = try SettingsFileFormat.parse(
+                LegacyExtensionMigration.cleanedSettings(data) ?? data)
             return parsed.issues + apply(parsed.values)
         } catch {
             return [error]

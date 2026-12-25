@@ -14,6 +14,7 @@ final class CloudSyncStateStore {
         /// What this build syncs; a change re-fetches everything older builds skipped.
         var catalog: String?
         var deferred: [String: Deferred] = [:]
+        var legacyExtensionFavorites: [LegacyExtensionSync.Favorite]?
 
         var waitingCategories: Set<SyncCategory> {
             Set(
@@ -58,9 +59,21 @@ final class CloudSyncStateStore {
     /// Forgets everything sync knew, keeping only this Mac's identity.
     func reset() {
         let identity = (state.deviceID, state.deviceName)
+        let retired = LegacyExtensionSync.deferredNames(in: state)
+        let deferred = state.deferred.filter { retired.contains($0.key) }
         state = State()
         (state.deviceID, state.deviceName) = identity
-        try? FileManager.default.removeItem(at: deferredDirectory)
+        // Only a confirmed cleanup deletes what old extensions synced.
+        state.deferred = deferred
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: deferredDirectory.path)) ?? []
+        let removed = files.filter { deferred[$0] == nil && !LegacyExtensionSync.isRecord($0) }
+        if removed.count == files.count {
+            try? FileManager.default.removeItem(at: deferredDirectory)
+        } else {
+            for name in removed {
+                try? FileManager.default.removeItem(at: deferredDirectory.appending(path: name))
+            }
+        }
         scheduleSave()
     }
 
