@@ -29,11 +29,13 @@
   boundary, and `ClipboardTests` exercises the shipped store. Its SQLite teardown uses `isolated deinit`.
 - **An image capture keeps the generation from its pasteboard poll.** Clear History and store close
   retire it across conversion and file writing; a stale capture inserts nothing and leaves no blob.
-- A database that cannot be opened is deleted and recreated. That is sound because a history is
-  captured rather than authored, and there is no UI for an unavailable clipboard; `QuicklinkStore`
-  deliberately does the opposite. It is **not** a licence to treat the file as disposable: it lives in
-  Application Support precisely because nothing else can put it back. The rebuild sets `wasRebuilt`,
-  so iCloud Sync merges the empty history again instead of deleting it from every Mac.
+- **A database that cannot be opened is preserved untouched, never silently deleted.** `openDatabase()`
+  sets `sqlite3_busy_timeout` before its WAL PRAGMA and schema setup so brief write locks wait out
+  instead of failing. If opening still fails, `isAvailable` becomes `false`, Clipboard History shows
+  an unavailable state, and Settings offers a confirmed Reset that moves `clipboard.sqlite3` (and
+  any `-wal`/`-shm` sidecars) aside so pinned entries remain recoverable, opens a fresh store, and
+  sets `wasRebuilt` so iCloud Sync merges the empty history again instead of deleting it from every
+  Mac.
 - **Rowid order is the history's recency, synced rows included.** `applySynced` writes another
   Mac's entries on its own connection off the main actor, in one transaction, then moves every row
   from the earliest arrival on to fresh rowids in time order. Re-indexing FTS is what that costs,
@@ -124,8 +126,9 @@ are mirrored in the observable `items` window; FTS search reaches older rows.
 may reclaim it at any time without telling the app, so a history kept there survives neither a restore
 nor a full disk, while the retention setting offers **Forever** and a pin is an explicit act.
 
-A database that won't open is deleted and recreated (worst case the store degrades to session-only
-in-memory history).
+A database that won't open is left untouched (`isAvailable == false`) until the user confirms a
+reset in Settings, which moves the unreadable files aside so they remain recoverable and opens a
+fresh database (while unavailable, the store degrades to session-only in-memory history).
 
 Image capture (TIFF→PNG re-encode + blob write) runs off the main actor via detached tasks; row
 inserts, original-text search, and pruning stay on the main actor.
@@ -412,8 +415,9 @@ Pins change five things:
 - **Unpinning re-recencies.** An unpinned row rejoins the history as its _newest_ entry rather than
   dropping back into the date bucket it came from, which would scroll the list out from under the
   selection. It uses the same atomic timestamp and rowid update as `promote`.
-- **Retention.** Pruning skips pinned rows (`AND pinned_at IS NULL`), so a pin outlives the retention
-  window, and "Clear History" skips them on the same condition, so only `remove` drops a pin.
+- **Retention and deletion.** Pruning skips pinned rows (`AND pinned_at IS NULL`), so a pin outlives
+  the retention window, and "Clear History" skips them on the same condition. Deleting a single
+  pinned entry asks for confirmation first; ordinary unpinned entries delete immediately.
 - **Selection.** Pinning lifts a row out of its date bucket, so `ClipboardCoordinator.togglePinnedClip` moves the
   palette selection to the row's new index in the _current_ results and bumps `palette.followToken`,
   which is what makes the list scroll the highlight back into view.

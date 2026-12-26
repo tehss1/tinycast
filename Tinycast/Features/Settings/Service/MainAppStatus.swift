@@ -50,6 +50,7 @@ struct MainAppStatus: Codable, Equatable, Sendable {
     var hyperKey = HyperKey()
     var modifierTapsNeedAccessibility = false
     var snippetsNeedAccessibility = false
+    var clipboardUnavailable = false
     var fileIndex: FileIndexer.Status = .off
     var cloudSync = CloudSync()
     var dictationModels = DictationModels()
