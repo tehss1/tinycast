@@ -221,6 +221,8 @@ selectable Markdown renderer with AI Chat.
   Typing does not extend retention, and typing in a conversation that expired while its panel was
   open or dismissed never saves it again; only a conversation that was never saved, such as a
   caret-first request before its first send, is created by autosave. In-flight requests remain recoverable until generation succeeds.
+  An untouched blank Composer or an expired conversation with no unsent instruction, screenshot
+  or pending work lets unattended updates proceed once its panel is dismissed.
   New emails without quoted history match only by the native Outlook editor identity.
   Recreating that editor, including restarting Outlook, may prevent an automatic match.
   Matching text alone in another app never restores an Outlook conversation.

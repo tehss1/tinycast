@@ -486,9 +486,12 @@ final class QuickActionPanelState {
 
     func blocksUnattendedUpdate(savedRecord: RewriteHistoryRecord?, pendingWork: Bool = false) -> Bool {
         guard !pendingWork, !isRunning, !isAttachingScreenshot, screenshot == nil,
-            !screenshotAttached, !lastHistorySaveFailed, let savedRecord,
-            historyRecord(now: savedRecord.updatedAt) == savedRecord else { return true }
-        return false
+            !screenshotAttached, !lastHistorySaveFailed else { return true }
+        if let savedRecord {
+            return historyRecord(now: savedRecord.updatedAt) != savedRecord
+        }
+        guard refinementInstruction.isEmpty, submittedInstruction == nil else { return true }
+        return !hasSavedHistory && (!original.isEmpty || !conversation.isEmpty || audienceOverride != nil)
     }
 
     func historyRecord(now: Date = Date()) -> RewriteHistoryRecord? {
