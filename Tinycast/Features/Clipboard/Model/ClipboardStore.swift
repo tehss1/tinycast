@@ -1237,6 +1237,16 @@ final class ClipboardStore {
         _ arrivals: [ClipboardItem], images: [String: Data], removing removed: Set<UUID>,
         inDatabaseAt url: URL, imagesDir: URL
     ) async -> Set<UUID> {
+        let allIDs = Set(arrivals.map(\.id)).union(removed)
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            sqlite3_close_v2(db)
+            return allIDs
+        }
+        defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, busyTimeout)
+        // Keep blob writes from racing an import's check for unreferenced files.
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return allIDs }
         var failed: Set<UUID> = []
         var written: [String] = []
         let arrivals = arrivals.filter { item in
@@ -1248,39 +1258,17 @@ final class ClipboardStore {
             written.append(path)
             return true
         }
-        guard
-            let orphaned = commitSynced(
-                arrivals, removing: removed, inDatabaseAt: url, imagesDir: imagesDir)
-        else {
-            for path in written { removeBlob(atPath: path) }
-            return failed.union(arrivals.map(\.id)).union(removed)
-        }
-        for path in orphaned { removeBlob(atPath: path) }
-        return failed
-    }
-
-    /// The owned blobs the removals freed, or nil once anything failed and the batch rolled back.
-    nonisolated private static func commitSynced(
-        _ arrivals: [ClipboardItem], removing removed: Set<UUID>, inDatabaseAt url: URL,
-        imagesDir: URL
-    ) -> [String]? {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
-            sqlite3_close_v2(db)
-            return nil
-        }
-        defer { sqlite3_close_v2(db) }
-        sqlite3_busy_timeout(db, busyTimeout)
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return nil }
         guard let orphaned = deleteRows(removed, in: db, imagesDir: imagesDir),
             upsertRows(arrivals, in: db),
             arrivals.map(\.createdAt).min().map({ resequence(db, since: $0) }) ?? true,
             sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK
         else {
             sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            return nil
+            for path in written { removeBlob(atPath: path) }
+            return allIDs
         }
-        return orphaned
+        for path in orphaned { removeBlob(atPath: path) }
+        return failed
     }
 
     nonisolated private static func deleteRows(
@@ -1336,43 +1324,63 @@ final class ClipboardStore {
         return true
     }
 
-    /// nil means the store could not be opened for import.
+    /// Nil means the import could not commit.
     nonisolated static func importStoredItems(
         inDatabaseAt url: URL, adoptingImagesInto imagesDirectory: URL? = nil,
         _ items: some Sequence<ClipboardItem>
     ) -> Int? {
-        var keys: Set<Int> = []
-        let complete = forEachStoredItem(inDatabaseAt: url) { keys.insert(importKey($0)) }
-        guard complete else { return nil }
-
+        guard readFlags(afterProbing: url) != nil else { return nil }
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
             sqlite3_close_v2(db)
             return nil
         }
         defer { sqlite3_close_v2(db) }
-        // A capture from the poller can hold the write lock; without this the import truncates.
         sqlite3_busy_timeout(db, busyTimeout)
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return nil
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return nil }
+        var adopted: Set<String> = []
+        var committed = false
+        defer {
+            if !committed {
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                removeUnusedImportBlobs(adopted, in: db)
+            }
         }
+
+        var keys: Set<Int> = []
+        guard forEachStoredItem(in: db, { keys.insert(importKey($0)) }) else { return nil }
+        guard let stmt = prepare(insertSQL, in: db) else { return nil }
         defer { sqlite3_finalize(stmt) }
         var inserted = 0
-        // One transaction for the batch: ~1 WAL commit rather than one per row.
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return nil }
         for staged in items {
             let item = adoptionTarget(staged, in: imagesDirectory)
             guard keys.insert(importKey(item)).inserted else { continue }
-            if item.imagePath != staged.imagePath,
-                !moveBlob(from: staged.imagePath, to: item.imagePath)
-            {
-                continue
+            if let path = item.imagePath, path != staged.imagePath {
+                guard let source = staged.imagePath, adoptBlob(from: source, at: path) else { continue }
+                adopted.insert(path)
             }
-            if bindAndInsert(stmt, item) { inserted += 1 }
+            guard bindAndInsert(stmt, item) else { return nil }
+            inserted += 1
         }
-        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { return nil }
-        return inserted
+        committed = sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK
+        return committed ? inserted : nil
+    }
+
+    nonisolated private static func removeUnusedImportBlobs(_ adopted: Set<String>, in db: OpaquePointer?) {
+        // SQLite can roll back a full disk error itself, so reacquire the lock before testing ownership.
+        guard !adopted.isEmpty, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return }
+        defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+        guard let stmt = prepare("SELECT image_path FROM items WHERE image_path IS NOT NULL", in: db)
+        else { return }
+        defer { sqlite3_finalize(stmt) }
+        var unused = adopted
+        var result = sqlite3_step(stmt)
+        while result == SQLITE_ROW {
+            if let path = columnString(stmt, 0) { unused.remove(path) }
+            result = sqlite3_step(stmt)
+        }
+        guard result == SQLITE_DONE else { return }
+        for path in unused { try? FileManager.default.removeItem(atPath: path) }
     }
 
     /// Hashed, never held: a whole history's text must not sit in memory to dedupe an import.
@@ -1396,13 +1404,17 @@ final class ClipboardStore {
             sourceBundleID: item.sourceBundleID, pinnedAt: item.pinnedAt)
     }
 
-    /// false leaves the row out, so none ever points into a staging tree about to be discarded.
-    nonisolated private static func moveBlob(from source: String?, to destination: String?) -> Bool {
-        guard let source, let destination else { return false }
+    nonisolated private static func adoptBlob(from source: String, at destination: String) -> Bool {
+        let manager = FileManager.default
         let from = URL(fileURLWithPath: source)
         let to = URL(fileURLWithPath: destination)
-        return (try? FileManager.default.moveItem(at: from, to: to)) != nil
-            || (try? FileManager.default.copyItem(at: from, to: to)) != nil
+        if (try? manager.linkItem(at: from, to: to)) != nil { return true }
+        guard !manager.fileExists(atPath: destination) else { return false }
+        // Copy across volumes before publishing the final name, so a failed copy cannot strand it.
+        let staged = to.deletingLastPathComponent().appending(path: ".clipboard-import-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: staged) }
+        return (try? manager.copyItem(at: from, to: staged)) != nil
+            && (try? manager.linkItem(at: staged, to: to)) != nil
     }
 
     /// Every row, off-main; false if the database is unavailable or the read stopped early.
@@ -1418,6 +1430,10 @@ final class ClipboardStore {
         }
         defer { sqlite3_close_v2(db) }
         sqlite3_busy_timeout(db, busyTimeout)
+        return forEachStoredItem(in: db, body)
+    }
+
+    private nonisolated static func forEachStoredItem(in db: OpaquePointer?, _ body: (ClipboardItem) -> Void) -> Bool {
         var stmt: OpaquePointer?
         let sql = """
             SELECT id, kind, text, image_path, created_at, source_app, pinned_at
