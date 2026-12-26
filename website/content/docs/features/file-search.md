@@ -82,8 +82,7 @@ result limit. It resets each time you open the palette.
 - **Copy Name** and **Copy Path** keep the palette open, so you can copy several in a row.
 - **Add to Favorites** puts the file or folder in the launcher's
   [Favorites](/docs/launcher/favorites), next to your apps.
-- **Move to Trash** doesn't ask for confirmation, because you can always restore files from the
-  Trash.
+- **Move to Trash** asks for confirmation before moving the named file or folder to the Trash.
 
 Copies made here appear in your [clipboard history](/docs/features/clipboard) like any other copy.
 

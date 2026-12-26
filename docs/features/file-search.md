@@ -286,12 +286,11 @@ never what the row means.
 | Copy Path                   | ⌃⌘C   | the standardized path, palette stays open                                                                                                                                                                                                                                                                                                         |
 | Paste File to …             | ⇧⌘V   | `Paster.pasteFile` into the recorded Tinycast editor or external app                                                                                                                                                                                                                                                                              |
 | Add / Remove from Favorites | ⇧⌘F   | saves the file or folder in the launcher’s shared Favorites order                                                                                                                                                                                                                                                                                 |
-| Move to Trash               | ⌃X    | `FileManager.trashItem` off the main actor, then the row leaves the session                                                                                                                                                                                                                                                                       |
+| Move to Trash               | ⌃X    | confirmation naming the item, then `FileManager.trashItem` off the main actor and the row leaves the session                                                                                                                                                                                                                                                                       |
 
 None of the copies is marked with `ClipboardManager.internalType`, so a copied file enters clipboard
-history like any other copy. Move to Trash rides the clipboard's own ⌃X, asks nothing first (trashing is
-undoable, as it is for Uninstall) and has no ⌃⇧X counterpart, since there
-is no "all" to trash. The three ⌘C chords differ only by their second modifier, which
+history like any other copy. Move to Trash rides the clipboard's own ⌃X, asks for confirmation, and has
+no ⌃⇧X counterpart, since there is no "all" to trash. The three ⌘C chords differ only by their second modifier, which
 `PaletteShortcut` reads in order: ⇧, then ⌥, then ⌃; bare ⌘C stays with the search field.
 
 The first in-flight query says nothing (the rows it is about to replace would only flash a message); an
