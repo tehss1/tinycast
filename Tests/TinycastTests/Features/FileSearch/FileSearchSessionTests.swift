@@ -236,6 +236,42 @@ extension FileSearchSuite {
             #expect(await log.calls == ["report", "report [Images]"])
         }
 
+        @Test func trashConfirmationKeepsTheNamedItemWhenDeclinedAndTrashesOnlyItWhenAccepted() async throws {
+            let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let firstURL = directory.appending(path: "first.txt")
+            let secondURL = directory.appending(path: "second.txt")
+            let trashURL = directory.appending(path: "trash.txt")
+            try Data().write(to: firstURL)
+            try Data().write(to: secondURL)
+            let first = FileSearchResult(url: firstURL, isDirectory: false, homeDirectory: directory)
+            let second = FileSearchResult(url: secondURL, isDirectory: false, homeDirectory: directory)
+            let session = FileSearchSession { query, _ in query == "first" ? [first] : [second] }
+            await session.search("first")?.value
+
+            let declined = try await FileSearchCoordinator.confirmAndTrash(
+                first, session: session, confirm: { item in
+                    #expect(item == first)
+                    return false
+                }, move: { _ in Issue.record("Declining must not move a file") })
+            #expect(!declined)
+            #expect(FileManager.default.fileExists(atPath: firstURL.path))
+            #expect(session.results == [first])
+
+            let accepted = try await FileSearchCoordinator.confirmAndTrash(
+                first, session: session, confirm: { item in
+                    #expect(item == first)
+                    await session.search("second")?.value
+                    return true
+                }, move: { url in try FileManager.default.moveItem(at: url, to: trashURL) })
+            #expect(accepted)
+            #expect(!FileManager.default.fileExists(atPath: firstURL.path))
+            #expect(FileManager.default.fileExists(atPath: trashURL.path))
+            #expect(FileManager.default.fileExists(atPath: secondURL.path))
+            #expect(session.results == [second])
+        }
+
         private actor SearchLog {
             private var pauses: [String: PausedSearch]
             private var active = 0

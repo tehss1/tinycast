@@ -158,11 +158,20 @@ final class FileSearchCoordinator {
     func trash(_ result: FileSearchResult) {
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    try FileManager.default.trashItem(at: result.url, resultingItemURL: nil)
-                }.value
-                session.remove(result)
-                core.showMessage(String(localized: "Moved to Trash"))
+                let moved = try await Self.confirmAndTrash(
+                    result, session: session,
+                    confirm: { result in
+                        await self.core.confirm(
+                            title: String(localized: "Move “\(result.name)” to Trash?"),
+                            message: String(localized: "You can recover it from the Trash in Finder."),
+                            symbol: "trash", confirmTitle: String(localized: "Move to Trash"))
+                    },
+                    move: { url in
+                        try await Task.detached(priority: .userInitiated) {
+                            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                        }.value
+                    })
+                if moved { core.showMessage(String(localized: "Moved to Trash")) }
             } catch {
                 await core.showNotice(
                     title: String(localized: "Couldn’t Move \(result.name) to Trash"),
@@ -170,5 +179,15 @@ final class FileSearchCoordinator {
                     symbol: "trash", tone: .danger)
             }
         }
+    }
+
+    static func confirmAndTrash(
+        _ result: FileSearchResult, session: FileSearchSession,
+        confirm: (FileSearchResult) async -> Bool, move: (URL) async throws -> Void
+    ) async throws -> Bool {
+        guard await confirm(result) else { return false }
+        try await move(result.url)
+        session.remove(result)
+        return true
     }
 }
