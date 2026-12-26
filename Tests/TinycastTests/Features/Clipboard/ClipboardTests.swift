@@ -55,6 +55,29 @@ extension ClipboardSuite {
             #expect(FileManager.default.fileExists(atPath: history.store.dbURL.path))
         }
 
+        @Test func cleanCloseReopensAndSearchesWithoutWALSidecars() throws {
+            let history = try History()
+            let store = history.store
+            history.add("saved clipboard entry", "other text")
+            store.close()
+
+            // A clean close checkpoints the rows, even when SQLite retains the sidecars.
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = URL(fileURLWithPath: store.dbURL.path + suffix)
+                if FileManager.default.fileExists(atPath: sidecar.path) {
+                    try FileManager.default.removeItem(at: sidecar)
+                }
+                try #require(!FileManager.default.fileExists(atPath: sidecar.path))
+            }
+
+            store.open()
+            try #require(store.isOpen)
+            #expect(store.isAvailable)
+            store.load()
+            #expect(texts(in: store) == ["other text", "saved clipboard entry"])
+            #expect(store.search("clipboard", filter: .all).compactMap(\.text) == ["saved clipboard entry"])
+        }
+
         @Test(.timeLimit(.minutes(1)))
         func clearAndCloseRetireImageCapturesWhileAFreshCapturePersists() async throws {
             let history = try History()

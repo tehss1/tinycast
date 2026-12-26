@@ -1043,10 +1043,21 @@ final class ClipboardStore {
         else { return true }
         var probe: OpaquePointer?
         defer { sqlite3_close(probe) }
-        guard sqlite3_open_v2(dbURL.path, &probe, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            return false
+        let openResult = sqlite3_open_v2(dbURL.path, &probe, SQLITE_OPEN_READONLY, nil)
+        let result: Int32
+        if openResult == SQLITE_OK {
+            sqlite3_busy_timeout(probe, Self.busyTimeout)
+            if Self.canReadSchema(in: probe) { return true }
+            result = sqlite3_extended_errcode(probe)
+        } else {
+            result = openResult
         }
-        sqlite3_busy_timeout(probe, Self.busyTimeout)
+        // SQLite may need to create WAL sidecars, which can fail on a read-only connection.
+        // CANTOPEN can surface on the first schema read. Keep only the primary result code.
+        return (result & 0xff) == SQLITE_CANTOPEN
+    }
+
+    private static func canReadSchema(in probe: OpaquePointer?) -> Bool {
         guard let hasItems = Self.tableExists("items", in: probe) else { return false }
         if hasItems {
             guard
@@ -1089,6 +1100,10 @@ final class ClipboardStore {
         else { return false }
         sqlite3_busy_timeout(db, Self.busyTimeout)
         // Keep SQLite from unlinking a leftover -wal if setup fails before open completes.
+        var originalPersistWAL: Int32 = -1
+        let canRestoreWAL =
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &originalPersistWAL)
+                == SQLITE_OK
         var persistWAL: Int32 = 1
         sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persistWAL)
         guard
@@ -1129,9 +1144,8 @@ final class ClipboardStore {
             insertStmt != nil && loadStmt != nil && windowFloorStmt != nil && searchStmt != nil
             && deleteByIDStmt != nil && pinStmt != nil && staleImagesStmt != nil
             && deleteStaleStmt != nil
-        if prepared {
-            var releaseWAL: Int32 = 0
-            sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &releaseWAL)
+        if prepared, canRestoreWAL {
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &originalPersistWAL)
         }
         return prepared
     }

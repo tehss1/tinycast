@@ -30,14 +30,16 @@
 - **An image capture keeps the generation from its pasteboard poll.** Clear History and store close
   retire it across conversion and file writing; a stale capture inserts nothing and leaves no blob.
 - **A database that cannot be opened is preserved untouched, never silently deleted.** `openDatabase()`
-  probes an existing file read-only before opening it read-write and keeps `SQLITE_FCNTL_PERSIST_WAL`
-  active until setup completes, so a failed open never checkpoints or deletes a leftover `-wal`, and
-  sets `sqlite3_busy_timeout` before its WAL PRAGMA and schema setup so brief write locks wait out
-  instead of failing. If opening still fails, `isAvailable` becomes `false`, Clipboard History shows
-  an unavailable state, and Settings offers a confirmed Reset that moves `clipboard.sqlite3` (and
-  any `-wal`/`-shm` sidecars) aside so pinned entries remain recoverable, opens a fresh store, and
-  sets `wasRebuilt` so iCloud Sync merges the empty history again instead of deleting it from every
-  Mac.
+  probes an existing file read-only to catch unreadable databases before a writable connection
+  can checkpoint or remove a leftover `-wal`. If the probe returns `SQLITE_CANTOPEN`, the store
+  tries the normal read-write open so SQLite can create missing WAL sidecars. The store enables
+  `SQLITE_FCNTL_PERSIST_WAL` during setup to guard against WAL removal and restores the connection's
+  original setting once setup succeeds. It sets `sqlite3_busy_timeout` before WAL and schema
+  setup to wait out brief write locks. If opening fails, `isAvailable` becomes `false`, Clipboard
+  History shows an unavailable state, and Settings offers a confirmed Reset that moves
+  `clipboard.sqlite3` and any `-wal`/`-shm` sidecars aside so pinned entries remain recoverable.
+  Reset then opens a fresh store and sets `wasRebuilt` so iCloud Sync merges the empty history
+  again instead of deleting it from every Mac.
 - **Rowid order is the history's recency, synced rows included.** `applySynced` writes another
   Mac's entries on its own connection off the main actor, in one transaction, then moves every row
   from the earliest arrival on to fresh rowids in time order. Re-indexing FTS is what that costs,
