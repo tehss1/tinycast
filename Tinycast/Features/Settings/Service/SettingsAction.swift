@@ -27,6 +27,7 @@ enum SettingsAction: Codable, Sendable {
     case deleteCustomQuickAction(UUID)
     case setShortcut(HotKeyAction, HotKeyBinding?)
     case clearClipboardHistory
+    case resetClipboardHistory
     case rebuildFileIndex
     case refreshFileAccess
     case reloadCalendar

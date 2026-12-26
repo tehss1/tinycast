@@ -6,6 +6,7 @@ enum BackupApplier {
     struct Summary: Sendable {
         var settings: SettingsBackup.ApplySummary?
         var clipboard = 0
+        var clipboardSkipped = false
         var snippets = 0
         var duplicateSnippets = 0
         var notes = 0
@@ -30,8 +31,7 @@ enum BackupApplier {
         }
         if appliedSlice { summary.settings = settings }
         if categories.contains(.clipboard) {
-            summary.clipboard = await importClipboard(bundle, into: core.clipboardStore)
-            if summary.clipboard > 0 { core.clipboardStore.load() }
+            await applyClipboard(bundle, to: core.clipboardStore, into: &summary)
         }
         if categories.contains(.snippets) {
             let incoming = await readSnippets(bundle)
@@ -48,10 +48,20 @@ enum BackupApplier {
 
     // MARK: - Parts
 
+    static func applyClipboard(
+        _ bundle: BackupBundle, to store: ClipboardStore, into summary: inout Summary
+    ) async {
+        guard store.isAvailable, let imported = await importClipboard(bundle, into: store) else {
+            summary.clipboardSkipped = true
+            return
+        }
+        summary.clipboard = imported
+        if imported > 0 { store.load() }
+    }
+
     /// Off-main and streamed: a restored history runs to hundreds of thousands of clips.
-    private nonisolated static func importClipboard(
-        _ bundle: BackupBundle, into store: ClipboardStore
-    ) async -> Int {
+    @concurrent
+    private static func importClipboard(_ bundle: BackupBundle, into store: ClipboardStore) async -> Int? {
         ClipboardStore.importStoredItems(
             inDatabaseAt: store.dbURL, adoptingImagesInto: store.imagesDir,
             bundle.clipboardItems().lazy.compactMap { staged($0, in: bundle) })

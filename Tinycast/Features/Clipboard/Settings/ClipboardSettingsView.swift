@@ -6,6 +6,7 @@ struct ClipboardSettingsView: View {
     @Environment(MainAppLink.self) private var mainApp
     @Environment(AppSettings.self) private var settings
     @State private var confirmingClear = false
+    @State private var confirmingReset = false
 
     var body: some View {
         @Bindable var settings = settings
@@ -18,6 +19,11 @@ struct ClipboardSettingsView: View {
                 }
             }
             .settingsAnchor(.clipboardClipboard)
+
+            if mainApp.status.clipboardUnavailable {
+                storageNotice
+                    .settingsEnabled(settings.clipboardEnabled)
+            }
 
             FeatureCommandsSection(owner: .clipboard, anchor: .clipboardCommands)
                 .settingsEnabled(settings.clipboardEnabled)
@@ -79,6 +85,37 @@ struct ClipboardSettingsView: View {
                 Text("This also clears your other Macs and can't be undone.")
             } else {
                 Text("This can't be undone.")
+            }
+        }
+        .confirmationDialog(
+            "Reset clipboard history?",
+            isPresented: $confirmingReset,
+            titleVisibility: .visible
+        ) {
+            Button("Reset History", role: .destructive) {
+                mainApp.send(.resetClipboardHistory)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                """
+                The unreadable database will be moved aside so you can recover it later, \
+                and a fresh clipboard history will start.
+                """
+            )
+        }
+    }
+
+    private var storageNotice: some View {
+        Section {
+            LabeledContent {
+                Button("Reset…", role: .destructive) { confirmingReset = true }
+            } label: {
+                Label(
+                    "Clipboard history couldn't be opened. Its database file is untouched.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(.orange)
             }
         }
     }

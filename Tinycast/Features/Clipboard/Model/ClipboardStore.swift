@@ -205,7 +205,9 @@ final class ClipboardStore {
     @ObservationIgnored private var textSearchMatches: [ClipboardItem] = []
 
     var maxAge: TimeInterval = ClipboardRetention.threeMonths.maxAge
-    /// Set when `open` discarded an unreadable file; iCloud Sync clears it after merging again.
+    /// False when opening failed; the file stays untouched until a confirmed reset.
+    private(set) var isAvailable = true
+    /// Set when a confirmed reset replaces an unreadable file; iCloud Sync clears it after merging.
     var wasRebuilt = false
 
     /// One-entry memo so repeated renders reuse the FTS result; cleared when `items` changes.
@@ -313,17 +315,44 @@ final class ClipboardStore {
     func open() {
         guard db == nil else { return }
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-        if openDatabase() { return }
-        // Captured, not authored: discard a corrupt or outdated database and start over.
-        closeDatabase()
-        for suffix in ["", "-wal", "-shm"] {
-            try? FileManager.default.removeItem(atPath: dbURL.path + suffix)
+        if openDatabase() {
+            isAvailable = true
+            return
         }
-        wasRebuilt = true
-        if !openDatabase() { closeDatabase() }
+        // Preserve the file until the user confirms a reset; pinned entries may be recoverable.
+        closeDatabase()
+        isAvailable = false
     }
 
     var isOpen: Bool { db != nil }
+
+    /// Retries opening before moving an unreadable database aside after confirmation.
+    @discardableResult
+    func resetDatabase() -> Bool {
+        open()
+        if isOpen {
+            load()
+            return true
+        }
+        setTextSearchEnabled(false)
+        extractionGeneration = UUID()
+        captureGeneration = UUID()
+        closeDatabase()
+        items = []
+        guard moveDatabaseAside() else {
+            isAvailable = false
+            return false
+        }
+        try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+        guard openDatabase() else {
+            closeDatabase()
+            isAvailable = false
+            return false
+        }
+        isAvailable = true
+        wasRebuilt = true
+        return true
+    }
 
     /// Every accessor is statement-guarded, so a closed store answers as an empty history.
     func close() {
@@ -331,6 +360,7 @@ final class ClipboardStore {
         extractionGeneration = UUID()
         captureGeneration = UUID()
         closeDatabase()
+        isAvailable = true
         items = []
     }
 
@@ -430,11 +460,12 @@ final class ClipboardStore {
 
     /// Bulk-insert from an import: original timestamps, external image paths, deduped.
     @discardableResult
-    func importEntries(_ entries: [ClipboardItem]) -> Int {
+    func importEntries(_ entries: [ClipboardItem]) -> Int? {
+        guard isAvailable else { return nil }
         // Oldest first so newest ends up with the highest rowid (load orders by rowid DESC).
         let inserted = Self.importStoredItems(
             inDatabaseAt: dbURL, entries.sorted { $0.createdAt < $1.createdAt })
-        load()
+        if inserted != nil { load() }
         return inserted
     }
 
@@ -983,15 +1014,125 @@ final class ClipboardStore {
         ImageDerivative.removeCopies(of: url)
     }
 
+    private func moveDatabaseAside() -> Bool {
+        let manager = FileManager.default
+        let directory = dbURL.deletingLastPathComponent()
+        let stem = dbURL.deletingPathExtension().lastPathComponent
+        let ext = dbURL.pathExtension
+        let asideBase = directory.appendingPathComponent(
+            "\(stem).unreadable-\(UUID().uuidString).\(ext)"
+        ).path
+        let sidecars = ["-wal", "-shm"]
+        let hasMain = manager.fileExists(atPath: dbURL.path)
+        let copyMain = hasMain && manager.fileExists(atPath: dbURL.path + "-wal")
+        var moved: [(from: String, to: String)] = []
+        do {
+            // A crash after moving -wal must leave its matching main file in the archive.
+            if copyMain { try manager.copyItem(atPath: dbURL.path, toPath: asideBase) }
+            for suffix in sidecars {
+                let source = dbURL.path + suffix
+                guard manager.fileExists(atPath: source) else { continue }
+                let destination = asideBase + suffix
+                try manager.moveItem(atPath: source, toPath: destination)
+                moved.append((source, destination))
+            }
+            if hasMain {
+                if copyMain {
+                    try manager.removeItem(atPath: dbURL.path)
+                } else {
+                    try manager.moveItem(atPath: dbURL.path, toPath: asideBase)
+                }
+            }
+            return true
+        } catch {
+            for pair in moved.reversed() {
+                try? manager.moveItem(atPath: pair.to, toPath: pair.from)
+            }
+            if copyMain && moved.allSatisfy({ !manager.fileExists(atPath: $0.to) }) {
+                try? manager.removeItem(atPath: asideBase)
+            }
+            return false
+        }
+    }
+
+    /// Probe before any writable open, which could checkpoint or delete a leftover WAL.
+    nonisolated private static func readFlags(afterProbing dbURL: URL) -> Int32? {
+        guard
+            let attributes = try? FileManager.default.attributesOfItem(atPath: dbURL.path),
+            let size = attributes[.size] as? NSNumber,
+            size.int64Value > 0
+        else {
+            return FileManager.default.fileExists(atPath: dbURL.path + "-wal") ? nil : SQLITE_OPEN_READONLY
+        }
+        var probe: OpaquePointer?
+        defer { sqlite3_close(probe) }
+        let openResult = sqlite3_open_v2(dbURL.path, &probe, SQLITE_OPEN_READONLY, nil)
+        let result: Int32
+        if openResult == SQLITE_OK {
+            sqlite3_busy_timeout(probe, Self.busyTimeout)
+            if Self.canReadSchema(in: probe) { return SQLITE_OPEN_READONLY }
+            result = sqlite3_extended_errcode(probe)
+        } else {
+            result = openResult
+        }
+        // CANTOPEN can surface during schema reads if SQLite needs to create WAL sidecars.
+        return (result & 0xff) == SQLITE_CANTOPEN ? SQLITE_OPEN_READWRITE : nil
+    }
+
+    nonisolated private static func canReadSchema(in probe: OpaquePointer?) -> Bool {
+        guard let hasItems = Self.tableExists("items", in: probe) else { return false }
+        if hasItems {
+            guard
+                let stmt = Self.prepare(
+                    "SELECT id, kind, text, image_path, created_at, source_app, pinned_at FROM items LIMIT 1",
+                    in: probe)
+            else { return false }
+            sqlite3_finalize(stmt)
+        }
+        guard let hasFTS = Self.tableExists("items_fts", in: probe) else { return false }
+        if hasFTS {
+            guard
+                let stmt = Self.prepare(
+                    "SELECT rowid FROM items_fts WHERE items_fts MATCH ? LIMIT 1", in: probe)
+            else { return false }
+            sqlite3_finalize(stmt)
+        }
+        return true
+    }
+
+    nonisolated private static func tableExists(_ name: String, in db: OpaquePointer?) -> Bool? {
+        guard
+            let stmt = prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1;", in: db)
+        else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: return nil
+        }
+    }
+
     private func openDatabase() -> Bool {
+        guard Self.readFlags(afterProbing: dbURL) != nil else { return false }
         guard
             sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
-                == SQLITE_OK,
+                == SQLITE_OK
+        else { return false }
+        sqlite3_busy_timeout(db, Self.busyTimeout)
+        // Keep SQLite from unlinking a leftover -wal if setup fails before open completes.
+        var originalPersistWAL: Int32 = -1
+        let canRestoreWAL =
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &originalPersistWAL)
+                == SQLITE_OK
+        var persistWAL: Int32 = 1
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persistWAL)
+        guard
             sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
                 == SQLITE_OK,
             sqlite3_exec(db, Self.schema, nil, nil, nil) == SQLITE_OK
         else { return false }
-        sqlite3_busy_timeout(db, Self.busyTimeout)
         insertStmt = prepare(Self.insertSQL)
         // Two indexed branches, deliberately not one OR. See docs/features/clipboard.md#store.
         loadStmt = prepare(
@@ -1021,9 +1162,14 @@ final class ClipboardStore {
             WHERE created_at < ? AND pinned_at IS NULL AND image_path IS NOT NULL
             """)
         deleteStaleStmt = prepare("DELETE FROM items WHERE created_at < ? AND pinned_at IS NULL")
-        return insertStmt != nil && loadStmt != nil && windowFloorStmt != nil && searchStmt != nil
+        let prepared =
+            insertStmt != nil && loadStmt != nil && windowFloorStmt != nil && searchStmt != nil
             && deleteByIDStmt != nil && pinStmt != nil && staleImagesStmt != nil
             && deleteStaleStmt != nil
+        if prepared, canRestoreWAL {
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &originalPersistWAL)
+        }
+        return prepared
     }
 
     private func prepare(_ sql: String) -> OpaquePointer? {
@@ -1158,30 +1304,31 @@ final class ClipboardStore {
         return true
     }
 
-    /// A staged blob moves into `imagesDirectory`, making `owns` true so retention reclaims it.
+    /// nil means the store could not be opened for import.
     nonisolated static func importStoredItems(
         inDatabaseAt url: URL, adoptingImagesInto imagesDirectory: URL? = nil,
         _ items: some Sequence<ClipboardItem>
-    ) -> Int {
+    ) -> Int? {
         var keys: Set<Int> = []
-        forEachStoredItem(inDatabaseAt: url) { keys.insert(importKey($0)) }
+        let complete = forEachStoredItem(inDatabaseAt: url) { keys.insert(importKey($0)) }
+        guard complete else { return nil }
 
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
             sqlite3_close_v2(db)
-            return 0
+            return nil
         }
         defer { sqlite3_close_v2(db) }
         // A capture from the poller can hold the write lock; without this the import truncates.
         sqlite3_busy_timeout(db, busyTimeout)
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return 0
+            return nil
         }
         defer { sqlite3_finalize(stmt) }
         var inserted = 0
         // One transaction for the batch: ~1 WAL commit rather than one per row.
-        sqlite3_exec(db, "BEGIN", nil, nil, nil)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return nil }
         for staged in items {
             let item = adoptionTarget(staged, in: imagesDirectory)
             guard keys.insert(importKey(item)).inserted else { continue }
@@ -1190,10 +1337,9 @@ final class ClipboardStore {
             {
                 continue
             }
-            bindAndInsert(stmt, item)
-            inserted += 1
+            if bindAndInsert(stmt, item) { inserted += 1 }
         }
-        sqlite3_exec(db, "COMMIT", nil, nil, nil)
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { return nil }
         return inserted
     }
 
@@ -1227,17 +1373,19 @@ final class ClipboardStore {
             || (try? FileManager.default.copyItem(at: from, to: to)) != nil
     }
 
-    /// Every row, off-main; false if the read stopped early. `READWRITE`: a WAL reader writes `-shm`.
+    /// Every row, off-main; false if the database is unavailable or the read stopped early.
     @discardableResult
     nonisolated static func forEachStoredItem(
         inDatabaseAt url: URL, _ body: (ClipboardItem) -> Void
     ) -> Bool {
+        guard let flags = readFlags(afterProbing: url) else { return false }
         var db: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(url.path, &db, flags, nil) == SQLITE_OK else {
             sqlite3_close_v2(db)
             return false
         }
         defer { sqlite3_close_v2(db) }
+        sqlite3_busy_timeout(db, busyTimeout)
         var stmt: OpaquePointer?
         let sql = """
             SELECT id, kind, text, image_path, created_at, source_app, pinned_at

@@ -24,6 +24,7 @@ enum BackupComposer {
         var manifest: BackupManifest
         /// Clips whose image file had already gone; reported rather than silently dropped.
         var missingImages: Int
+        var clipboardSkipped: Bool
     }
 
     static func plan(_ categories: Set<BackupCategory>, from core: AppCore) -> Plan {
@@ -41,7 +42,9 @@ enum BackupComposer {
                 plan.files[category] = Plan.File(data: data, count: count)
             }
         }
-        if categories.contains(.clipboard) { plan.clipboardDatabase = core.clipboardStore.dbURL }
+        if categories.contains(.clipboard), core.clipboardStore.isAvailable {
+            plan.clipboardDatabase = core.clipboardStore.dbURL
+        }
         if categories.contains(.snippets) {
             plan.snippetsDirectory = core.snippetsStore.snippetsDirectory
         }
@@ -63,15 +66,22 @@ enum BackupComposer {
         try bundle.prepare(plan.categories)
         var counts: [String: Int] = [:]
         var missingImages = 0
+        var clipboardSkipped = false
 
         for (category, file) in plan.files {
             try bundle.write(file.data, to: bundle.location(of: category))
             counts[category.rawValue] = file.count
         }
-        if let database = plan.clipboardDatabase {
-            let outcome = try writeClipboard(from: database, into: bundle)
-            counts[BackupCategory.clipboard.rawValue] = outcome.written
-            missingImages = outcome.missing
+        if plan.categories.contains(.clipboard) {
+            if let database = plan.clipboardDatabase,
+                let outcome = try writeClipboard(from: database, into: bundle)
+            {
+                counts[BackupCategory.clipboard.rawValue] = outcome.written
+                missingImages = outcome.missing
+            } else {
+                try FileManager.default.removeItem(at: bundle.location(of: .clipboard))
+                clipboardSkipped = true
+            }
         }
         if let directory = plan.snippetsDirectory {
             counts[BackupCategory.snippets.rawValue] = try copyDocuments(
@@ -89,7 +99,8 @@ enum BackupComposer {
         let manifest = BackupManifest(
             appVersion: plan.appVersion, createdAt: Date(), counts: counts)
         try bundle.writeManifest(manifest)
-        return Result(manifest: manifest, missingImages: missingImages)
+        return Result(
+            manifest: manifest, missingImages: missingImages, clipboardSkipped: clipboardSkipped)
     }
 
     // MARK: - Parts
@@ -97,13 +108,13 @@ enum BackupComposer {
     private nonisolated static func writeClipboard(
         from database: URL, into bundle: BackupBundle
     )
-        throws -> (written: Int, missing: Int)
+        throws -> (written: Int, missing: Int)?
     {
         let writer = try bundle.clipboardWriter()
         var written = 0
         var missing = 0
         var failure: Error?
-        ClipboardStore.forEachStoredItem(inDatabaseAt: database) { item in
+        let complete = ClipboardStore.forEachStoredItem(inDatabaseAt: database) { item in
             guard failure == nil else { return }
             do {
                 guard let portable = try portableItem(item, into: bundle) else {
@@ -117,7 +128,7 @@ enum BackupComposer {
             }
         }
         if let failure { throw failure }
-        return (written, missing)
+        return complete ? (written, missing) : nil
     }
 
     /// nil when the image has gone; hardlinked where the volume allows, so PNGs cost inodes.

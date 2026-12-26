@@ -153,7 +153,11 @@ enum BackupActions {
         result.backup.apply(to: core, into: &settings)
         summary.settings = settings
         if !result.clipboard.isEmpty {
-            summary.clipboard = core.clipboardStore.importEntries(result.clipboard)
+            if let imported = core.clipboardStore.importEntries(result.clipboard) {
+                summary.clipboard = imported
+            } else {
+                summary.clipboardSkipped = true
+            }
         }
         return report(summary, raycast: true)
     }
@@ -221,6 +225,9 @@ enum BackupActions {
         }
 
         var skipped = summary.problems.map { BackupReport.Skipped(reason: $0) }
+        if summary.clipboardSkipped {
+            skipped.append(.init(reason: clipboardSkippedText, destination: .pane(.clipboard)))
+        }
         let shortcuts = summary.skippedShortcuts
         if shortcuts.unsupportedHyperKey {
             setup.insert(.hyperKey)
@@ -266,15 +273,20 @@ enum BackupActions {
 
     static func exportText(_ result: BackupComposer.Result) -> String {
         let labels = BackupCategory.ordered(result.manifest.categories).map(\.descriptor.label)
+        if labels.isEmpty && result.clipboardSkipped { return clipboardSkippedText }
         var text =
             labels.isEmpty
             ? String(localized: "Nothing was selected.")
             : String(localized: "Saved \(labels.formatted(.list(type: .and))).")
+        if result.clipboardSkipped { text += " " + clipboardSkippedText }
         if result.missingImages > 0 {
             text += " " + String(localized: "\(result.missingImages) images were unavailable and skipped.")
         }
         return text
     }
+
+    private static let clipboardSkippedText =
+        String(localized: "Clipboard history was skipped because it couldn’t be opened.")
 
     static let nothingImportedText = String(localized: "Nothing to import from this file.")
 

@@ -163,9 +163,37 @@ final class ClipboardCoordinator {
         }
     }
 
-    func delete(_ item: ClipboardItem) {
-        clipboardStore.remove(item)
-        windowController.quickLook.close()
+    func delete(_ item: ClipboardItem) async {
+        await Self.delete(
+            item, from: clipboardStore,
+            confirm: { title, message, symbol, confirmTitle in
+                await core.confirm(
+                    title: title, message: message, symbol: symbol, confirmTitle: confirmTitle)
+            },
+            onRemoved: { windowController.quickLook.close() })
+    }
+
+    /// Pinned entries are deliberate keeps, so only they ask before deletion.
+    static func delete(
+        _ item: ClipboardItem,
+        from store: ClipboardStore,
+        confirm: @MainActor (String, String, String, String) async -> Bool,
+        onRemoved: @MainActor () -> Void = {}
+    ) async {
+        if item.isPinned {
+            let label = ClipboardActionsMenu.headerText(item)
+            let message =
+                label.isEmpty
+                ? String(localized: "This pinned entry will be removed. This can't be undone.")
+                : String(localized: "“\(label)” will be removed. This can't be undone.")
+            guard
+                await confirm(
+                    String(localized: "Delete pinned entry?"), message, "trash",
+                    String(localized: "Delete"))
+            else { return }
+        }
+        store.remove(item)
+        onRemoved()
     }
 
     /// Both the ⌃⇧X chord and the menu row land here, so neither can skip the confirmation.
@@ -193,9 +221,27 @@ final class ClipboardCoordinator {
 
     /// Reachable with the feature off, so what was kept before can still be erased afterwards.
     func clearHistory() {
-        clipboardStore.open()
+        if !clipboardStore.isOpen {
+            clipboardStore.open()
+            clipboardStore.load()
+        }
         clipboardStore.clearAll()
         if !settings.clipboardEnabled { clipboardStore.close() }
+    }
+
+    /// Runs only after Settings confirmation.
+    func resetHistory() {
+        clipboardStore.maxAge = settings.clipboardRetention.maxAge
+        guard clipboardStore.resetDatabase() else {
+            core.showMessage(String(localized: "Couldn't reset clipboard history."), tone: .danger)
+            return
+        }
+        if !settings.clipboardEnabled {
+            clipboardStore.close()
+        } else {
+            core.applyClipboardTextSearch()
+        }
+        windowController.quickLook.close()
     }
 
     func copyToClipboard(_ item: ClipboardItem) {
