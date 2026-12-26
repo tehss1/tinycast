@@ -266,6 +266,16 @@ final class RewriteHistoryStore {
         return true
     }
 
+    func canDiscardPlaceholder(_ candidate: RewriteHistoryRecord, pendingWork: Bool = false) -> Bool {
+        guard !pendingWork, Self.isPlaceholder(candidate) else { return false }
+        return records.first { $0.id == candidate.id }.map(Self.isPlaceholder) ?? true
+    }
+
+    private static func isPlaceholder(_ record: RewriteHistoryRecord) -> Bool {
+        record.original.isEmpty && record.messages.isEmpty && record.pendingInstruction?.isEmpty != false
+            && record.screenshotAttached != true && record.audienceOverride == nil
+    }
+
     @discardableResult
     func remove(id: UUID) -> Bool {
         // A conversation that never saved has nothing to delete, even while saving is blocked.

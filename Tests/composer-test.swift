@@ -220,6 +220,7 @@ struct ComposerTests {
         try historyIsScopedAndRecoversInput()
         try historyStorageRecoversValidRecords()
         try historyReadFailureBlocksSavingWithoutOfferingReset()
+        try deliveringFromHistoryKeepsAScreenshotOnlyConversation()
         try historyKeyIsLazyAndWritesArePrivate()
         try historyKeyWaitsOffTheMainActor()
         try updatedThreadKeepsConversation()
@@ -1546,6 +1547,26 @@ struct ComposerTests {
         expect(!store.save(state.historyRecord()!), "read failures block a save")
         _ = store.resetUnreadableHistory()
         expect((try? Data(contentsOf: inaccessible)) == bytes, "a read failure preserves the existing file")
+    }
+
+    static func deliveringFromHistoryKeepsAScreenshotOnlyConversation() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComposerHistoryScreenshot-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = RewriteHistoryStore(directory: directory, key: { historyKey })
+        let state = QuickActionPanelState(action: .rewrite, original: "",
+            targetLanguage: .init(identifier: "en"), awaitsWritingInstruction: true)
+        let blank = state.historyRecord()!
+        expect(history.canDiscardPlaceholder(blank), "a blank idle placeholder can be removed")
+        expect(!history.canDiscardPlaceholder(blank, pendingWork: true), "pending work keeps the placeholder")
+        state.refinementInstruction = "Typed text"
+        expect(!history.canDiscardPlaceholder(state.historyRecord()!), "typed text keeps the conversation")
+        state.refinementInstruction = ""
+        state.setScreenshot(.init(png: Data([1]), pixelWidth: 1, pixelHeight: 1, width: 1, height: 1))
+        let attached = state.historyRecord()!
+        expect(!history.canDiscardPlaceholder(attached), "a screenshot keeps a conversation with no messages")
+        expect(history.save(attached), "the screenshot metadata saves")
+        expect(!history.canDiscardPlaceholder(blank), "a stored attachment keeps the record even if live state is blank")
     }
 
     static func historyKeyIsLazyAndWritesArePrivate() throws {
