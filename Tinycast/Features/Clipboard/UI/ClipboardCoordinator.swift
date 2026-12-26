@@ -221,18 +221,21 @@ final class ClipboardCoordinator {
 
     /// Reachable with the feature off, so what was kept before can still be erased afterwards.
     func clearHistory() {
-        clipboardStore.open()
+        if !clipboardStore.isOpen {
+            clipboardStore.open()
+            clipboardStore.load()
+        }
         clipboardStore.clearAll()
         if !settings.clipboardEnabled { clipboardStore.close() }
     }
 
-    /// Runs only after Settings confirmation; moves the unreadable file aside and reopens fresh.
+    /// Runs only after Settings confirmation.
     func resetHistory() {
+        clipboardStore.maxAge = settings.clipboardRetention.maxAge
         guard clipboardStore.resetDatabase() else {
             core.showMessage(String(localized: "Couldn't reset clipboard history."), tone: .danger)
             return
         }
-        clipboardStore.maxAge = settings.clipboardRetention.maxAge
         if !settings.clipboardEnabled {
             clipboardStore.close()
         } else {

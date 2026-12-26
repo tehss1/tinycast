@@ -162,6 +162,13 @@ struct ClipboardScreen: PaletteScreen {
                     .frame(width: 1)
                 ClipboardPreview(item: selected)
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !store.isAvailable {
+                    Text("Clipboard history couldn't be opened")
+                        .foregroundStyle(Theme.Colors.textSecondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
         }
     }
 }

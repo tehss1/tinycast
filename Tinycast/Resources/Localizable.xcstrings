@@ -35927,6 +35927,58 @@
         }
       }
     },
+    "Clipboard history was skipped because it couldn’t be opened." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Zwischenablageverlauf wurde übersprungen, weil er nicht geöffnet werden konnte."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se omitió el historial del portapapeles porque no se pudo abrir."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’historique du presse-papiers a été ignoré, car il n’a pas pu être ouvert."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "クリップボード履歴を開けなかったため、スキップしました。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "클립보드 기록을 열 수 없어 건너뛰었습니다."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O histórico da área de transferência foi ignorado porque não pôde ser aberto."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "История буфера обмена пропущена, поскольку её не удалось открыть."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法打开剪贴板历史记录，已跳过。"
+          }
+        }
+      }
+    },
     "Close" : {
       "comment" : "Closes the camera panel",
       "localizations" : {

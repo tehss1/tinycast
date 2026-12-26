@@ -35,11 +35,14 @@
   tries the normal read-write open so SQLite can create missing WAL sidecars. The store enables
   `SQLITE_FCNTL_PERSIST_WAL` during setup to guard against WAL removal and restores the connection's
   original setting once setup succeeds. It sets `sqlite3_busy_timeout` before WAL and schema
-  setup to wait out brief write locks. If opening fails, `isAvailable` becomes `false`, Clipboard
-  History shows an unavailable state, and Settings offers a confirmed Reset that moves
-  `clipboard.sqlite3` and any `-wal`/`-shm` sidecars aside so pinned entries remain recoverable.
-  Reset then opens a fresh store and sets `wasRebuilt` so iCloud Sync merges the empty history
-  again instead of deleting it from every Mac.
+  setup to wait out brief write locks. A zero-byte database may start a new history if there
+  is no leftover WAL. If opening fails, `isAvailable` becomes `false`, Clipboard History keeps its
+  warning visible, and backup export and import report skipping the history. Backup reads use
+  the same preflight even when Clipboard History is switched off. Settings offers a confirmed
+  Reset that first retries opening and loads the history if it can. If the retry fails and a WAL
+  exists, Reset archives a copy of the main file before moving the sidecars so the WAL keeps its
+  matching database even if the app quits during the move. Reset opens a fresh store and sets
+  `wasRebuilt` so iCloud Sync can merge the empty history again.
 - **Rowid order is the history's recency, synced rows included.** `applySynced` writes another
   Mac's entries on its own connection off the main actor, in one transaction, then moves every row
   from the earliest arrival on to fresh rowids in time order. Re-indexing FTS is what that costs,

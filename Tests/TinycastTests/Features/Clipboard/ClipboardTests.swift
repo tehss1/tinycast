@@ -416,6 +416,7 @@ extension ClipboardSuite {
         @Test func resettingAnUnreadableDatabaseMovesItAsideRebuildsAndFlagsOnlyOnce() throws {
             let corruptBytes = Data("not a database".utf8)
             let walBytes = Data("leftover wal".utf8)
+            let shmBytes = Data("leftover shm".utf8)
             let scratch = try ScratchDirectory("clipboard-reset")
             let dbURL = scratch.url.appending(path: "clipboard.sqlite3")
             let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
@@ -424,6 +425,7 @@ extension ClipboardSuite {
             try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
             try corruptBytes.write(to: dbURL)
             try walBytes.write(to: walURL)
+            try shmBytes.write(to: URL(fileURLWithPath: dbURL.path + "-shm"))
             try Data("png".utf8).write(to: pinnedBlob)
 
             let store = ClipboardStore(directory: scratch.url)
@@ -444,6 +446,7 @@ extension ClipboardSuite {
             let movedWAL = URL(fileURLWithPath: movedDB.path + "-wal")
             #expect(try Data(contentsOf: movedDB) == corruptBytes)
             #expect(try Data(contentsOf: movedWAL) == walBytes)
+            #expect(try Data(contentsOf: URL(fileURLWithPath: movedDB.path + "-shm")) == shmBytes)
             #expect(FileManager.default.fileExists(atPath: pinnedBlob.path))
 
             let reopened = ClipboardStore(directory: scratch.url)
@@ -501,6 +504,131 @@ extension ClipboardSuite {
             let movedWAL = URL(fileURLWithPath: movedDB.path + "-wal")
             #expect(try Data(contentsOf: movedDB) == damagedMain)
             #expect(try Data(contentsOf: movedWAL) == validWAL)
+        }
+
+        @Test func backupExportAndImportPreserveUnavailableHistoryEvenAfterClose() async throws {
+            let (mainBytes, validWAL) = try makeDamagedMainWithValidWAL()
+            var walBytes = validWAL
+            walBytes[32 + 24] ^= 0xff
+            let scratch = try ScratchDirectory("clipboard-backup")
+            let database = scratch.url.appending(path: "clipboard.sqlite3")
+            let wal = URL(fileURLWithPath: database.path + "-wal")
+            try mainBytes.write(to: database)
+            try walBytes.write(to: wal)
+            let store = ClipboardStore(directory: scratch.url)
+            try #require(!store.isAvailable)
+            store.close()
+            try #require(store.isAvailable && !store.isOpen)
+
+            let exported = BackupBundle(root: scratch.url.appending(path: "export"))
+            let result = try BackupComposer.write(
+                .init(categories: [.clipboard], appVersion: "1", clipboardDatabase: database),
+                into: exported)
+            #expect(result.clipboardSkipped)
+            #expect(!result.manifest.categories.contains(.clipboard))
+            #expect(!FileManager.default.fileExists(atPath: exported.location(of: .clipboard).path))
+            #expect(try Data(contentsOf: database) == mainBytes)
+            #expect(try Data(contentsOf: wal) == walBytes)
+
+            let imported = BackupBundle(root: scratch.url.appending(path: "import"))
+            try imported.prepare([.clipboard])
+            do {
+                let writer = try imported.clipboardWriter()
+                try writer.write(
+                    BackupClipboardItem(
+                        kind: .text, text: "incoming clip", imageName: nil, createdAt: .now,
+                        sourceBundleID: nil, pinnedAt: nil))
+            }
+            var summary = BackupApplier.Summary()
+            await BackupApplier.applyClipboard(imported, to: store, into: &summary)
+            #expect(summary.clipboardSkipped)
+            #expect(summary.clipboard == 0)
+            #expect(BackupActions.report(summary).skipped.map(\.reason) == [BackupActions.exportText(result)])
+            #expect(try Data(contentsOf: database) == mainBytes)
+            #expect(try Data(contentsOf: wal) == walBytes)
+
+            #expect(store.importEntries([ClipboardItem(text: "incoming clip", sourceBundleID: nil)]) == nil)
+            #expect(try Data(contentsOf: database) == mainBytes)
+            #expect(try Data(contentsOf: wal) == walBytes)
+        }
+
+        @Test func backupsCanReadAndRestoreClosedHealthyHistoryWithoutSidecars() async throws {
+            let source = try History()
+            let destination = try History()
+            source.add("saved clip")
+            for store in [source.store, destination.store] {
+                store.close()
+                for suffix in ["-wal", "-shm"] {
+                    let sidecar = URL(fileURLWithPath: store.dbURL.path + suffix)
+                    if FileManager.default.fileExists(atPath: sidecar.path) {
+                        try FileManager.default.removeItem(at: sidecar)
+                    }
+                }
+            }
+
+            let scratch = try ScratchDirectory("clipboard-backup")
+            let bundle = BackupBundle(root: scratch.url)
+            let result = try BackupComposer.write(
+                .init(categories: [.clipboard], appVersion: "1", clipboardDatabase: source.store.dbURL),
+                into: bundle)
+            #expect(!result.clipboardSkipped)
+            #expect(result.manifest.count(.clipboard) == 1)
+
+            var summary = BackupApplier.Summary()
+            await BackupApplier.applyClipboard(bundle, to: destination.store, into: &summary)
+            #expect(!summary.clipboardSkipped)
+            #expect(summary.clipboard == 1)
+            destination.store.open()
+            destination.store.load()
+            #expect(texts(in: destination.store) == ["saved clip"])
+        }
+
+        @Test(arguments: [false, true])
+        func zeroByteDatabaseOpensOnlyWithoutALeftoverWAL(_ hasWAL: Bool) throws {
+            let scratch = try ScratchDirectory("clipboard-empty")
+            let database = scratch.url.appending(path: "clipboard.sqlite3")
+            let wal = URL(fileURLWithPath: database.path + "-wal")
+            let walBytes = Data("leftover wal".utf8)
+            try Data().write(to: database)
+            if hasWAL { try walBytes.write(to: wal) }
+
+            let store = ClipboardStore(directory: scratch.url)
+            defer { store.close() }
+            #expect(store.isOpen == !hasWAL)
+            #expect(store.isAvailable == !hasWAL)
+            #expect(!store.wasRebuilt)
+            if hasWAL {
+                #expect(try Data(contentsOf: database).isEmpty)
+                #expect(try Data(contentsOf: wal) == walBytes)
+            }
+        }
+
+        @Test func resetRetriesATemporarilyLockedDatabaseAndKeepsItsPins() throws {
+            let history = try History()
+            let store = history.store
+            history.add("pinned clip", "unpinned clip")
+            try history.pin("pinned clip")
+            store.close()
+
+            do {
+                var lock: OpaquePointer?
+                defer { sqlite3_close(lock) }
+                try #require(sqlite3_open_v2(store.dbURL.path, &lock, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+                try #require(
+                    sqlite3_exec(lock, "PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;", nil, nil, nil)
+                        == SQLITE_OK)
+                store.open()
+                try #require(!store.isAvailable)
+            }
+
+            #expect(store.resetDatabase())
+            #expect(store.isOpen)
+            #expect(store.isAvailable)
+            #expect(!store.wasRebuilt)
+            #expect(texts(in: store) == ["pinned clip", "unpinned clip"])
+            #expect(store.items.first(where: \.isPinned)?.text == "pinned clip")
+            let names = try FileManager.default.contentsOfDirectory(atPath: history.directory.path)
+            #expect(!names.contains { $0.hasPrefix("clipboard.unreadable-") })
         }
 
         @Test(.timeLimit(.minutes(1)))
