@@ -619,6 +619,7 @@ final class QuickActionCoordinator {
                 core.showMessage(String(localized: "Couldn't reset Composer history"), tone: .danger)
             }
             guard !Task.isCancelled else { return }
+            if history.hasLoadError { reportHistoryFailure() }
             forgetComposer()
         }
         if let note = target.note {
