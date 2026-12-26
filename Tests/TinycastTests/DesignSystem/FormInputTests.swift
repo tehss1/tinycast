@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import Testing
 
@@ -23,6 +24,39 @@ extension DesignSystemSuite {
                 #expect(panel.styleMask.contains(.nonactivatingPanel))
                 #expect(panel.allowsToolTipsWhenApplicationIsInactive)
             }
+        }
+
+        @Test func dialogIgnoresRepeatedKeysAndStillAcceptsFreshPresses() throws {
+            let frame = NSRect(x: 0, y: 0, width: 300, height: 100)
+            let panel = DialogPanel(content: NSView(frame: frame), cornerRadius: Theme.Radius.dialog)
+            defer { panel.close() }
+            panel.handlesTabKey = true
+            var presses: [String] = []
+            panel.onKey = { key in
+                switch key {
+                case .confirm: presses.append("confirm")
+                case .cancel: presses.append("cancel")
+                case .tab: presses.append("tab")
+                case .backtab: presses.append("backtab")
+                default: Issue.record("Unexpected dialog key")
+                }
+            }
+            let keys: [(Int, String, NSEvent.ModifierFlags)] = [
+                (kVK_Return, "\r", []), (kVK_ANSI_KeypadEnter, "\u{3}", []),
+                (kVK_Escape, "\u{1b}", []), (kVK_Tab, "\t", []), (kVK_Tab, "\t", .shift)
+            ]
+            for repeats in [true, false] {
+                for (key, characters, modifiers) in keys {
+                    let event = try #require(
+                        NSEvent.keyEvent(
+                            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                            windowNumber: panel.windowNumber, context: nil, characters: characters,
+                            charactersIgnoringModifiers: characters, isARepeat: repeats, keyCode: UInt16(key)))
+                    panel.sendEvent(event)
+                }
+                if repeats { #expect(presses.isEmpty) }
+            }
+            #expect(presses == ["confirm", "confirm", "cancel", "tab", "backtab"])
         }
 
         // MARK: Single-line input
