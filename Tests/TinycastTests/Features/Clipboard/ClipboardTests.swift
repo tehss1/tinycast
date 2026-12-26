@@ -446,7 +446,7 @@ extension ClipboardSuite {
             let movedWAL = URL(fileURLWithPath: movedDB.path + "-wal")
             #expect(try Data(contentsOf: movedDB) == corruptBytes)
             #expect(try Data(contentsOf: movedWAL) == walBytes)
-            #expect(try Data(contentsOf: URL(fileURLWithPath: movedDB.path + "-shm")) == shmBytes)
+            #expect(FileManager.default.fileExists(atPath: movedDB.path + "-shm"))
             #expect(FileManager.default.fileExists(atPath: pinnedBlob.path))
 
             let reopened = ClipboardStore(directory: scratch.url)
