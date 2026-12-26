@@ -30,6 +30,8 @@
 - **An image capture keeps the generation from its pasteboard poll.** Clear History and store close
   retire it across conversion and file writing; a stale capture inserts nothing and leaves no blob.
 - **A database that cannot be opened is preserved untouched, never silently deleted.** `openDatabase()`
+  probes an existing file read-only before opening it read-write and keeps `SQLITE_FCNTL_PERSIST_WAL`
+  active until setup completes, so a failed open never checkpoints or deletes a leftover `-wal`, and
   sets `sqlite3_busy_timeout` before its WAL PRAGMA and schema setup so brief write locks wait out
   instead of failing. If opening still fails, `isAvailable` becomes `false`, Clipboard History shows
   an unavailable state, and Settings offers a confirmed Reset that moves `clipboard.sqlite3` (and

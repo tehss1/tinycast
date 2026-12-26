@@ -430,6 +430,56 @@ extension ClipboardSuite {
             #expect(!reopened.wasRebuilt)
         }
 
+        @Test func failedOpenAndClosePreserveDatabaseAndWALBytes() throws {
+            let garbageMain = Data("not a database".utf8)
+            let garbageWAL = Data("leftover wal".utf8)
+            let garbageScratch = try ScratchDirectory("clipboard-garbage-wal")
+            let garbageDB = garbageScratch.url.appending(path: "clipboard.sqlite3")
+            let garbageWALURL = URL(fileURLWithPath: garbageDB.path + "-wal")
+            try garbageMain.write(to: garbageDB)
+            try garbageWAL.write(to: garbageWALURL)
+
+            let garbageStore = ClipboardStore(directory: garbageScratch.url)
+            #expect(!garbageStore.isOpen)
+            #expect(!garbageStore.isAvailable)
+            #expect(!garbageStore.wasRebuilt)
+            garbageStore.close()
+            #expect(try Data(contentsOf: garbageDB) == garbageMain)
+            #expect(try Data(contentsOf: garbageWALURL) == garbageWAL)
+
+            garbageStore.open()
+            garbageStore.close()
+            #expect(try Data(contentsOf: garbageDB) == garbageMain)
+            #expect(try Data(contentsOf: garbageWALURL) == garbageWAL)
+
+            let (damagedMain, validWAL) = try makeDamagedMainWithValidWAL()
+            let damagedScratch = try ScratchDirectory("clipboard-damaged-wal")
+            let damagedDB = damagedScratch.url.appending(path: "clipboard.sqlite3")
+            let damagedWALURL = URL(fileURLWithPath: damagedDB.path + "-wal")
+            try damagedMain.write(to: damagedDB)
+            try validWAL.write(to: damagedWALURL)
+
+            let damagedStore = ClipboardStore(directory: damagedScratch.url)
+            #expect(!damagedStore.isOpen)
+            #expect(!damagedStore.isAvailable)
+            #expect(!damagedStore.wasRebuilt)
+            damagedStore.close()
+            #expect(try Data(contentsOf: damagedDB) == damagedMain)
+            #expect(try Data(contentsOf: damagedWALURL) == validWAL)
+
+            damagedStore.open()
+            defer { damagedStore.close() }
+            #expect(!damagedStore.isOpen)
+            #expect(damagedStore.resetDatabase())
+            let names = try FileManager.default.contentsOfDirectory(atPath: damagedScratch.url.path)
+            let movedName = try #require(
+                names.first { $0.hasPrefix("clipboard.unreadable-") && $0.hasSuffix(".sqlite3") })
+            let movedDB = damagedScratch.url.appending(path: movedName)
+            let movedWAL = URL(fileURLWithPath: movedDB.path + "-wal")
+            #expect(try Data(contentsOf: movedDB) == damagedMain)
+            #expect(try Data(contentsOf: movedWAL) == validWAL)
+        }
+
         @Test(.timeLimit(.minutes(1)))
         func openingWaitsOutABriefWriteLockDuringSchemaSetup() async throws {
             let history = try History()
@@ -714,6 +764,40 @@ extension ClipboardSuite {
             defer { sqlite3_close(db) }
             try #require(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
             try #require(sqlite3_exec(db, "DROP INDEX items_pinned_at;", nil, nil, nil) == SQLITE_OK)
+        }
+
+        private func makeDamagedMainWithValidWAL() throws -> (main: Data, wal: Data) {
+            let seed = try History()
+            seed.add("row in main")
+            let dbPath = seed.store.dbURL.path
+            seed.store.close()
+
+            var writer: OpaquePointer?
+            var reader: OpaquePointer?
+            defer {
+                sqlite3_close(reader)
+                sqlite3_close(writer)
+            }
+            try #require(sqlite3_open_v2(dbPath, &writer, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            try #require(
+                sqlite3_exec(writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;", nil, nil, nil)
+                    == SQLITE_OK)
+            try #require(sqlite3_open_v2(dbPath, &reader, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+            try #require(
+                sqlite3_exec(reader, "BEGIN; SELECT count(*) FROM items;", nil, nil, nil) == SQLITE_OK)
+            let insertSQL = """
+                INSERT INTO items(id, kind, text, image_path, created_at, source_app, pinned_at)
+                VALUES('00000000-0000-0000-0000-000000000002', 'text', 'pinned in wal', NULL, 2.0, NULL, 2.0);
+                """
+            try #require(sqlite3_exec(writer, insertSQL, nil, nil, nil) == SQLITE_OK)
+
+            let validMain = try Data(contentsOf: seed.store.dbURL)
+            let validWAL = try Data(contentsOf: URL(fileURLWithPath: dbPath + "-wal"))
+            let marker = Data("pinned in wal".utf8)
+            try #require(validWAL.range(of: marker) != nil)
+            try #require(validMain.range(of: marker) == nil)
+            let damagedMain = Data("NOT A VALID HEADER".utf8) + validMain.dropFirst(18)
+            return (damagedMain, validWAL)
         }
     }
 }

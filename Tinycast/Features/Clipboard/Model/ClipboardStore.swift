@@ -1034,12 +1034,63 @@ final class ClipboardStore {
         return true
     }
 
+    /// Probes an existing file read-only so a failed open never checkpoints or deletes `-wal`.
+    private func preflightReadableDatabase() -> Bool {
+        guard
+            let attributes = try? FileManager.default.attributesOfItem(atPath: dbURL.path),
+            let size = attributes[.size] as? NSNumber,
+            size.int64Value > 0
+        else { return true }
+        var probe: OpaquePointer?
+        defer { sqlite3_close(probe) }
+        guard sqlite3_open_v2(dbURL.path, &probe, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            return false
+        }
+        sqlite3_busy_timeout(probe, Self.busyTimeout)
+        guard let hasItems = Self.tableExists("items", in: probe) else { return false }
+        if hasItems {
+            guard
+                let stmt = Self.prepare(
+                    "SELECT id, kind, text, image_path, created_at, source_app, pinned_at FROM items LIMIT 1",
+                    in: probe)
+            else { return false }
+            sqlite3_finalize(stmt)
+        }
+        guard let hasFTS = Self.tableExists("items_fts", in: probe) else { return false }
+        if hasFTS {
+            guard
+                let stmt = Self.prepare(
+                    "SELECT rowid FROM items_fts WHERE items_fts MATCH ? LIMIT 1", in: probe)
+            else { return false }
+            sqlite3_finalize(stmt)
+        }
+        return true
+    }
+
+    private static func tableExists(_ name: String, in db: OpaquePointer?) -> Bool? {
+        guard
+            let stmt = prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1;", in: db)
+        else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: return nil
+        }
+    }
+
     private func openDatabase() -> Bool {
+        guard preflightReadableDatabase() else { return false }
         guard
             sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
                 == SQLITE_OK
         else { return false }
         sqlite3_busy_timeout(db, Self.busyTimeout)
+        // Keep SQLite from unlinking a leftover -wal if setup fails before open completes.
+        var persistWAL: Int32 = 1
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persistWAL)
         guard
             sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
                 == SQLITE_OK,
@@ -1074,9 +1125,15 @@ final class ClipboardStore {
             WHERE created_at < ? AND pinned_at IS NULL AND image_path IS NOT NULL
             """)
         deleteStaleStmt = prepare("DELETE FROM items WHERE created_at < ? AND pinned_at IS NULL")
-        return insertStmt != nil && loadStmt != nil && windowFloorStmt != nil && searchStmt != nil
+        let prepared =
+            insertStmt != nil && loadStmt != nil && windowFloorStmt != nil && searchStmt != nil
             && deleteByIDStmt != nil && pinStmt != nil && staleImagesStmt != nil
             && deleteStaleStmt != nil
+        if prepared {
+            var releaseWAL: Int32 = 0
+            sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &releaseWAL)
+        }
+        return prepared
     }
 
     private func prepare(_ sql: String) -> OpaquePointer? {
