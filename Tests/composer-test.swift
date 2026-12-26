@@ -1502,8 +1502,17 @@ struct ComposerTests {
         let recreated = RewriteHistoryStore(
             directory: directory, keyLookup: { (recreatedKey, true) }, now: { timestamp })
         recreated.load()
-        expect(!FileManager.default.fileExists(atPath: file.path) && recreated.save(record),
-            "a key Keychain just created cannot open older history, so that file stops blocking saves")
+        expect((try? Data(contentsOf: file)) == before && recreated.needsReset && !recreated.save(record),
+            "a newly created key preserves existing history and blocks saves until reset")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        expect(!recreated.resetUnreadableHistory() && recreated.needsReset && !recreated.save(record),
+            "a failed reset leaves history blocked")
+        expect((try? Data(contentsOf: file)) == before, "a failed reset preserves the old history bytes")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        expect(recreated.resetUnreadableHistory()
+            && !FileManager.default.fileExists(atPath: file.path) && !recreated.needsReset && recreated.save(record),
+            "an explicit reset removes unreadable history and allows saving with the new key")
         let kept = try Data(contentsOf: file)
         let existing = RewriteHistoryStore(
             directory: directory, keyLookup: { (wrongKey, false) }, now: { timestamp })

@@ -185,9 +185,10 @@ selectable Markdown renderer with AI Chat.
   excluded from backups. Saves stage the encrypted file with owner-only permissions and backup exclusion before
   atomically replacing the destination, so a failed save leaves the previous file intact. An
   unexpired file that cannot be read or authenticated is preserved and blocks writes, so an
-  unexpected key cannot replace unread history with an empty list. Two cases end that block early:
-  the file is removed by hand, or Keychain had no key and `RewriteHistoryKey.lookup()` just created
-  one, which cannot have sealed it; that orphaned file is deleted. Inside an authenticated file,
+  unexpected key cannot replace unread history with an empty list. If the available Keychain key
+  cannot unlock saved history, Composer asks once per launch before removing the old file.
+  Cancel keeps the file and leaves saves blocked while it remains. An unavailable Keychain key
+  does not trigger the reset prompt. Inside an authenticated file,
   individual malformed records are skipped rather than discarding the rest.
   A file last written more than seven days ago is deleted at launch without its key, since every
   save rewrites it. Running Composer again on the same Outlook email restores its transcript. When

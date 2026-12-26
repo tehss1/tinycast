@@ -22,6 +22,26 @@ final class QuickActionCoordinator {
         case deleted
     }
 
+    @MainActor
+    final class HistoryResetPrompt {
+        private var prompted = false
+
+        func offer(for history: RewriteHistoryStore, confirm: Confirm, onFailure: () -> Void) async {
+            guard history.needsReset, !prompted, !Task.isCancelled else { return }
+            prompted = true
+            guard await confirm(
+                String(localized: "Reset Composer history?"),
+                String(localized: """
+                    Saved Composer history couldn't be unlocked with the current Keychain key. \
+                    Resetting removes the old history file so new conversations can save. \
+                    Cancel leaves the file untouched.
+                    """),
+                "clock.arrow.circlepath", String(localized: "Reset History")
+            ), !Task.isCancelled else { return }
+            if !history.resetUnreadableHistory() { onFailure() }
+        }
+    }
+
     private struct NoteSelection {
         let editor: NoteTextView
         let document: NoteEditorInput
@@ -38,6 +58,7 @@ final class QuickActionCoordinator {
     private let settings: AppSettings
     private let store: QuickActionSettingsStore
     private let history: RewriteHistoryStore
+    private let historyResetPrompt = HistoryResetPrompt()
     private let customActions: CustomQuickActionStore
     private let injector: TextInjector
     private let appIndex: AppIndex
@@ -594,6 +615,9 @@ final class QuickActionCoordinator {
             await history.loadOnFirstUse()
             if keychainWaitGeneration == waiting { keychainWaitGeneration = nil }
             notice.cancel()
+            await historyResetPrompt.offer(for: history, confirm: confirm) {
+                core.showMessage(String(localized: "Couldn't reset Composer history"), tone: .danger)
+            }
             guard !Task.isCancelled else { return }
             forgetComposer()
         }

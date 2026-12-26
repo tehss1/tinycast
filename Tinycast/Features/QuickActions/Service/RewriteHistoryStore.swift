@@ -7,6 +7,7 @@ import Observation
 @Observable
 final class RewriteHistoryStore {
     private(set) var records: [RewriteHistoryRecord] = []
+    private(set) var needsReset = false
 
     static let retentionDays = 7
     static let retention = TimeInterval(retentionDays * 24 * 60 * 60)
@@ -84,6 +85,7 @@ final class RewriteHistoryStore {
     private func tidyAndFindFile() -> Bool {
         tidy()
         unreadableFile = FileManager.default.fileExists(atPath: fileURL.path)
+        if !unreadableFile { needsReset = false }
         return unreadableFile
     }
 
@@ -116,20 +118,33 @@ final class RewriteHistoryStore {
     }
 
     private func open(with key: SymmetricKey?) {
-        if key != nil, keyIsNew {
-            // Sealed under a key Keychain no longer holds, so nothing will ever open it again.
-            try? FileManager.default.removeItem(at: fileURL)
-            unreadableFile = false
-            return
-        }
-        guard let sealed = try? Data(contentsOf: fileURL), let key,
+        guard let key else { return }
+        guard !keyIsNew, let sealed = try? Data(contentsOf: fileURL),
             let data = Self.opened(sealed, with: key),
             let decoded = try? JSONDecoder().decode(DecodedRecords.self, from: data).records
-        else { return }
+        else {
+            needsReset = true
+            return
+        }
         unreadableFile = false
+        needsReset = false
         let retained = Self.retained(decoded, now: now())
         records = retained
         if retained.count != decoded.count { _ = persist(retained) }
+    }
+
+    func resetUnreadableHistory() -> Bool {
+        guard needsReset else { return true }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // The file may have been removed while confirmation was open.
+        } catch {
+            return false
+        }
+        unreadableFile = false
+        needsReset = false
+        return true
     }
 
     /// Every save rewrites the file, so one this old holds only expired records, key or no key.
@@ -255,6 +270,7 @@ final class RewriteHistoryStore {
                 guard !exists || isExpiredOnDisk else { return false }
                 if exists { try FileManager.default.removeItem(at: fileURL) }
                 unreadableFile = false
+                needsReset = false
             }
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -85,6 +85,59 @@ extension QuickActionsSuite.QuickActionTests {
         #expect(active === fixture.saved && active.isRunning)
     }
 
+    @Test func newKeyPreservesExistingHistoryUntilConfirmedReset() async throws {
+        let fixture = try ConversationDeletionFixture()
+        let record = try #require(fixture.history.records.first)
+        let bytes = try Data(contentsOf: fixture.file)
+        let newKey = SymmetricKey(size: .bits256)
+        let reopened = RewriteHistoryStore(directory: fixture.file.deletingLastPathComponent(),
+            keyLookup: { (newKey, true) })
+        await reopened.loadOnFirstUse()
+        #expect(reopened.needsReset)
+        #expect(!reopened.save(record))
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+
+        let prompt = QuickActionCoordinator.HistoryResetPrompt()
+        var cancellations = 0
+        for _ in 0..<2 {
+            await prompt.offer(for: reopened, confirm: { _, _, _, _ in
+                cancellations += 1
+                return false
+            }, onFailure: { Issue.record("Cancel attempted a reset") })
+        }
+        #expect(cancellations == 1)
+        #expect(reopened.needsReset)
+        #expect(!reopened.save(record))
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+
+        let nextLaunch = QuickActionCoordinator.HistoryResetPrompt()
+        await nextLaunch.offer(for: reopened, confirm: { _, _, _, _ in
+            #expect((try? Data(contentsOf: fixture.file)) == bytes)
+            return true
+        }, onFailure: { Issue.record("Confirmed reset failed") })
+        #expect(!FileManager.default.fileExists(atPath: fixture.file.path))
+        #expect(!reopened.needsReset)
+        #expect(reopened.save(record))
+    }
+
+    @Test func temporaryHistoryKeyFailureNeverOffersReset() async throws {
+        let fixture = try ConversationDeletionFixture()
+        let record = try #require(fixture.history.records.first)
+        let bytes = try Data(contentsOf: fixture.file)
+        let unavailable = RewriteHistoryStore(directory: fixture.file.deletingLastPathComponent(),
+            keyLookup: { nil })
+        await unavailable.loadOnFirstUse()
+
+        let prompt = QuickActionCoordinator.HistoryResetPrompt()
+        await prompt.offer(for: unavailable, confirm: { _, _, _, _ in
+            Issue.record("An unavailable key offered to reset history")
+            return false
+        }, onFailure: { Issue.record("An unavailable key attempted a reset") })
+        #expect(!unavailable.needsReset)
+        #expect(!unavailable.save(record))
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+    }
+
     @MainActor
     private struct ConversationDeletionFixture {
         private let directory: ScratchDirectory
