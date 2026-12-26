@@ -237,8 +237,8 @@ selectable Markdown renderer with AI Chat.
   Right-clicking a sidebar row,
   or pressing ⌘⌫ while the request field is not being edited, opens the shown conversation's
   conversation menu, with New Conversation and Delete Conversation. VoiceOver also offers deletion
-  on each row. Deleting the active conversation also closes its panel, even when history could not
-  be saved. Composer captures the Outlook editor and draft boundary even with email context off;
+  on each row. Each route asks before deleting and identifies the conversation. Deleting the active
+  conversation closes its panel, even when history could not be saved. Composer captures the Outlook editor and draft boundary even with email context off;
   headers and quoted messages are not added to the model request in that mode, and history is
   not resumed then, since an editor identity alone cannot tell a new email from a closed one. The
   capture happens before the first-use Keychain wait so its prompt cannot steal the editor focus.

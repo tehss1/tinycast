@@ -14,6 +14,14 @@ enum ComposerClaudeSetup: Equatable {
 @MainActor
 @Observable
 final class QuickActionCoordinator {
+    typealias Confirm = @MainActor (String, String?, String?, String) async -> Bool
+
+    enum ConversationDeletion {
+        case cancelled
+        case failed
+        case deleted
+    }
+
     private struct NoteSelection {
         let editor: NoteTextView
         let document: NoteEditorInput
@@ -41,6 +49,7 @@ final class QuickActionCoordinator {
     private let paletteCoordinator: PaletteCoordinator
     private let panels = QuickActionPanelController()
     private unowned let core: AppCore
+    private let confirm: Confirm
 
     private static let launcherCommands = Set(BuiltInQuickAction.allCases.map(CommandID.init))
 
@@ -236,7 +245,7 @@ final class QuickActionCoordinator {
         customActions: CustomQuickActionStore, injector: TextInjector,
         appIndex: AppIndex, hotKeys: HotKeyManager, favorites: FavoritesStore,
         visibility: VisibilityStore, ranking: LauncherRankingStore, aliases: AliasStore,
-        paletteCoordinator: PaletteCoordinator, core: AppCore
+        paletteCoordinator: PaletteCoordinator, core: AppCore, confirm: Confirm? = nil
     ) {
         self.settings = settings
         self.store = store
@@ -251,6 +260,10 @@ final class QuickActionCoordinator {
         self.aliases = aliases
         self.paletteCoordinator = paletteCoordinator
         self.core = core
+        self.confirm = confirm ?? { [unowned core] title, message, symbol, label in
+            await core.confirm(title: title, message: message, symbol: symbol, confirmTitle: label)
+        }
+        panels.isShowingDialog = { [unowned core] in core.isShowingDialog }
     }
 
     func applyEnabled() {
@@ -902,17 +915,44 @@ final class QuickActionCoordinator {
         }
     }
 
-    func deleteComposerConversation(_ id: UUID, from state: QuickActionPanelState) {
-        guard history.remove(id: id) else {
-            core.showMessage("Couldn't delete the Composer conversation", tone: .danger)
-            return
+    func deleteComposerConversation(_ id: UUID, from state: QuickActionPanelState) async {
+        let result = await Self.requestConversationDeletion(
+            id, from: state, history: history, confirm: confirm,
+            activeComposer: { self.activeComposer },
+            discard: { self.discardComposer($0) })
+        if case .failed = result {
+            core.showMessage(String(localized: "Couldn't delete the Composer conversation"), tone: .danger)
         }
-        guard id == state.historyID else { return }
+        panels.refocus(ifPresenting: state)
+    }
+
+    private func discardComposer(_ state: QuickActionPanelState) {
         pendingSave?.cancel()
         pendingSave = nil
         forgetComposer()
-        halt()
-        panels.dismiss(preservingDraft: false)
+        if state.isRunning { halt() }
+        panels.dismiss(preservingDraft: false, ifPresenting: state)
+    }
+
+    static func requestConversationDeletion(
+        _ id: UUID, from state: QuickActionPanelState, history: RewriteHistoryStore,
+        confirm: Confirm, activeComposer: () -> QuickActionPanelState?,
+        discard: (QuickActionPanelState) -> Void
+    ) async -> ConversationDeletion {
+        let record = id == state.historyID
+            ? state.historyRecord()
+            : history.records.first { $0.id == id }
+        guard let record else { return .cancelled }
+        let title = record.subject.flatMap { $0.isEmpty ? nil : RewriteHistoryRecord.displaySubject($0) }
+            ?? record.title
+        guard await confirm(
+            String(localized: "Delete conversation?"),
+            String(localized: "“\(title)” will be removed. This can't be undone."),
+            "trash", String(localized: "Delete")
+        ), !Task.isCancelled else { return .cancelled }
+        guard history.remove(id: id) else { return .failed }
+        if let active = activeComposer(), active.historyID == id { discard(active) }
+        return .deleted
     }
 
     /// A panel may restart its own run, never silently cancel another Quick Action's.
