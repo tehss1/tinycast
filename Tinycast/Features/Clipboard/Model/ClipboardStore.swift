@@ -205,7 +205,9 @@ final class ClipboardStore {
     @ObservationIgnored private var textSearchMatches: [ClipboardItem] = []
 
     var maxAge: TimeInterval = ClipboardRetention.threeMonths.maxAge
-    /// Set when `open` discarded an unreadable file; iCloud Sync clears it after merging again.
+    /// False when opening failed; the file stays untouched until a confirmed reset.
+    private(set) var isAvailable = true
+    /// Set when a confirmed reset replaces an unreadable file; iCloud Sync clears it after merging.
     var wasRebuilt = false
 
     /// One-entry memo so repeated renders reuse the FTS result; cleared when `items` changes.
@@ -313,17 +315,39 @@ final class ClipboardStore {
     func open() {
         guard db == nil else { return }
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-        if openDatabase() { return }
-        // Captured, not authored: discard a corrupt or outdated database and start over.
-        closeDatabase()
-        for suffix in ["", "-wal", "-shm"] {
-            try? FileManager.default.removeItem(atPath: dbURL.path + suffix)
+        if openDatabase() {
+            isAvailable = true
+            return
         }
-        wasRebuilt = true
-        if !openDatabase() { closeDatabase() }
+        // Preserve the file until the user confirms a reset; pinned entries may be recoverable.
+        closeDatabase()
+        isAvailable = false
     }
 
     var isOpen: Bool { db != nil }
+
+    /// Moves an unreadable database aside after confirmation and opens a fresh store.
+    @discardableResult
+    func resetDatabase() -> Bool {
+        setTextSearchEnabled(false)
+        extractionGeneration = UUID()
+        captureGeneration = UUID()
+        closeDatabase()
+        items = []
+        guard moveDatabaseAside() else {
+            isAvailable = false
+            return false
+        }
+        try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+        guard openDatabase() else {
+            closeDatabase()
+            isAvailable = false
+            return false
+        }
+        isAvailable = true
+        wasRebuilt = true
+        return true
+    }
 
     /// Every accessor is statement-guarded, so a closed store answers as an empty history.
     func close() {
@@ -331,6 +355,7 @@ final class ClipboardStore {
         extractionGeneration = UUID()
         captureGeneration = UUID()
         closeDatabase()
+        isAvailable = true
         items = []
     }
 
@@ -983,15 +1008,43 @@ final class ClipboardStore {
         ImageDerivative.removeCopies(of: url)
     }
 
+    private func moveDatabaseAside() -> Bool {
+        let manager = FileManager.default
+        let directory = dbURL.deletingLastPathComponent()
+        let stem = dbURL.deletingPathExtension().lastPathComponent
+        let ext = dbURL.pathExtension
+        let asideBase = directory.appendingPathComponent(
+            "\(stem).unreadable-\(UUID().uuidString).\(ext)"
+        ).path
+        var moved: [(from: String, to: String)] = []
+        for suffix in ["", "-wal", "-shm"] {
+            let source = dbURL.path + suffix
+            guard manager.fileExists(atPath: source) else { continue }
+            let destination = asideBase + suffix
+            do {
+                try manager.moveItem(atPath: source, toPath: destination)
+                moved.append((source, destination))
+            } catch {
+                for pair in moved.reversed() {
+                    try? manager.moveItem(atPath: pair.to, toPath: pair.from)
+                }
+                return false
+            }
+        }
+        return true
+    }
+
     private func openDatabase() -> Bool {
         guard
             sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
-                == SQLITE_OK,
+                == SQLITE_OK
+        else { return false }
+        sqlite3_busy_timeout(db, Self.busyTimeout)
+        guard
             sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil)
                 == SQLITE_OK,
             sqlite3_exec(db, Self.schema, nil, nil, nil) == SQLITE_OK
         else { return false }
-        sqlite3_busy_timeout(db, Self.busyTimeout)
         insertStmt = prepare(Self.insertSQL)
         // Two indexed branches, deliberately not one OR. See docs/features/clipboard.md#store.
         loadStmt = prepare(

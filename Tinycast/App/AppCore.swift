@@ -752,7 +752,7 @@ final class AppCore {
 
     /// Idempotent: both switches are tracked, and either one flipping re-runs the whole decision.
     func applyClipboardTextSearch() {
-        guard settings.clipboardEnabled, settings.clipboardTextSearchEnabled else {
+        guard settings.clipboardEnabled, settings.clipboardTextSearchEnabled, clipboardStore.isAvailable else {
             clipboardStore.onItemsChanged = nil
             clipboardStore.onSearchResultsChanged = nil
             clipboardStore.setTextSearchEnabled(false)

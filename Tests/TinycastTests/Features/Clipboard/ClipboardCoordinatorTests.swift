@@ -181,6 +181,70 @@ extension ClipboardSuite {
             #expect(palette.selection == 2)
         }
 
+        @Test func deletingAPinnedEntryRequiresConfirmationAndKeepsItOnCancel() async throws {
+            let unpinned = try history(of: "ordinary clip", pinned: false)
+            let pinnedText = try #require(store.items.first { $0.isPinned })
+
+            let blob = store.imagesDir.appending(path: "pinned-image.png")
+            try Data("png".utf8).write(to: blob)
+            let seededImage = ClipboardItem(
+                id: UUID(), kind: .image, text: nil, imagePath: blob.path, createdAt: .now,
+                sourceBundleID: nil, pinnedAt: .now)
+            #expect(store.importEntries([seededImage]) == 1)
+            let pinnedImage = try #require(store.items.first { $0.id == seededImage.id })
+
+            var prompts: [(title: String, message: String)] = []
+            var removedCount = 0
+
+            await ClipboardCoordinator.delete(
+                unpinned, from: store,
+                confirm: { title, message, _, _ in
+                    prompts.append((title, message))
+                    return false
+                },
+                onRemoved: { removedCount += 1 })
+            #expect(prompts.isEmpty)
+            #expect(removedCount == 1)
+            #expect(!store.items.contains { $0.id == unpinned.id })
+
+            await ClipboardCoordinator.delete(
+                pinnedText, from: store,
+                confirm: { title, message, _, _ in
+                    prompts.append((title, message))
+                    return false
+                },
+                onRemoved: { removedCount += 1 })
+            #expect(prompts.count == 1)
+            #expect(prompts[0].title == "Delete pinned entry?")
+            #expect(prompts[0].message.contains("other pin"))
+            #expect(removedCount == 1)
+            #expect(store.items.contains { $0.id == pinnedText.id })
+
+            await ClipboardCoordinator.delete(
+                pinnedImage, from: store,
+                confirm: { title, message, _, _ in
+                    prompts.append((title, message))
+                    return false
+                },
+                onRemoved: { removedCount += 1 })
+            #expect(prompts.count == 2)
+            #expect(removedCount == 1)
+            #expect(store.items.contains { $0.id == pinnedImage.id })
+            #expect(FileManager.default.fileExists(atPath: blob.path))
+
+            await ClipboardCoordinator.delete(
+                pinnedImage, from: store,
+                confirm: { title, message, _, _ in
+                    prompts.append((title, message))
+                    return true
+                },
+                onRemoved: { removedCount += 1 })
+            #expect(prompts.count == 3)
+            #expect(removedCount == 2)
+            #expect(!store.items.contains { $0.id == pinnedImage.id })
+            #expect(!FileManager.default.fileExists(atPath: blob.path))
+        }
+
         /// Marked rows are Tinycast's own writes, which capture skips instead of recording a new entry.
         private var boardIsMarked: Bool {
             board.types?.contains(ClipboardManager.internalType) == true

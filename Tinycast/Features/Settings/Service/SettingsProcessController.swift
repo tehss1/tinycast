@@ -193,6 +193,8 @@ final class SettingsProcessController {
             core.hotKeys.setBinding(binding, for: action)
         case .clearClipboardHistory:
             core.clipboardCoordinator.clearHistory()
+        case .resetClipboardHistory:
+            core.clipboardCoordinator.resetHistory()
         case .rebuildFileIndex:
             core.fileSearchCoordinator.rebuildIndex()
         case .refreshFileAccess:
@@ -381,6 +383,7 @@ final class SettingsProcessController {
                 takeover: hyperKeyInspection.takeover, diagnostics: hyperKeyInspection.diagnostics),
             modifierTapsNeedAccessibility: core.hotKeys.modifierTapMonitor.needsAccessibility,
             snippetsNeedAccessibility: core.snippetListener.status == .needsAccessibility,
+            clipboardUnavailable: !core.clipboardStore.isAvailable,
             fileIndex: core.fileIndexer.status,
             cloudSync: MainAppStatus.CloudSync(
                 status: cloud.status, stopReason: cloud.stopReason, counts: cloud.counts,

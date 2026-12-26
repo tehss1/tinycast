@@ -79,6 +79,48 @@ extension DesktopTests {
             }
         }
 
+        @Test(arguments: Launch.palettes)
+        func deletingAPinnedEntryAsksBeforeRemovingIt(_ layout: Launch) async throws {
+            try await EndToEnd.run(layout, preferences: ["clipboardEnabled": "YES"]) { desktop in
+                desktop.app.terminate()
+                try seedHistory(in: desktop.support)
+                try desktop.relaunch()
+                try desktop.launch("Clipboard History")
+                let search = desktop.search("clipboard")
+                try search.requireText("")
+                let rows = desktop.app.scrollViews.firstMatch.staticTexts
+                let pinned = rows["Cobalt receipt"]
+                let unpinned = rows["Amber receipt"]
+                try pinned.requireVisible()
+                try unpinned.requireVisible()
+
+                desktop.app.typeText("Cobalt")
+                try search.requireText("Cobalt")
+                try desktop.action("Pin Entry")
+                desktop.key(.escape)
+                try search.requireText("")
+                try unpinned.requireVisible()
+
+                try desktop.action("Delete Entry")
+                try unpinned.requireGone()
+                try pinned.requireVisible()
+
+                desktop.app.typeText("Cobalt")
+                try search.requireText("Cobalt")
+                let confirm = desktop.app.buttons["Delete"]
+                try desktop.action("Delete Entry")
+                try confirm.requireVisible()
+                desktop.key(.escape)
+                try confirm.requireGone()
+                try pinned.requireVisible()
+
+                try desktop.action("Delete Entry")
+                try confirm.clickWhenReady()
+                try confirm.requireGone()
+                try pinned.requireGone()
+            }
+        }
+
         private func seedHistory(in support: URL) throws {
             let file = support.appending(path: "clipboard.sqlite3")
             var database: OpaquePointer?

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SQLite3
 import Testing
 
 @testable import Tinycast
@@ -352,13 +353,164 @@ extension ClipboardSuite {
             #expect(updated.isPinned)
         }
 
-        @Test func anUnreadableDatabaseIsRebuiltAndFlaggedOnlyOnce() throws {
+        @Test func anUnreadableDatabaseIsPreservedAndStaysUnavailableUntilReset() throws {
+            let corruptBytes = Data("not a database".utf8)
             let scratch = try ScratchDirectory("clipboard-corrupt")
-            try Data("not a database".utf8).write(to: scratch.url.appending(path: "clipboard.sqlite3"))
-            let rebuilt = ClipboardStore(directory: scratch.url)
-            #expect(rebuilt.isOpen)
-            #expect(rebuilt.wasRebuilt)
-            #expect(!ClipboardStore(directory: scratch.url).wasRebuilt)
+            let dbURL = scratch.url.appending(path: "clipboard.sqlite3")
+            try corruptBytes.write(to: dbURL)
+
+            let store = ClipboardStore(directory: scratch.url)
+            defer { store.close() }
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(!store.wasRebuilt)
+            #expect(try Data(contentsOf: dbURL) == corruptBytes)
+
+            store.close()
+            #expect(store.isAvailable)
+            store.open()
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(!store.wasRebuilt)
+            #expect(try Data(contentsOf: dbURL) == corruptBytes)
+
+            let seed = try History()
+            seed.add("truncated sample")
+            let validBytes = try Data(contentsOf: seed.store.dbURL)
+            let truncatedBytes = Data(validBytes.prefix(50))
+            let truncatedScratch = try ScratchDirectory("clipboard-truncated")
+            let truncatedURL = truncatedScratch.url.appending(path: "clipboard.sqlite3")
+            try truncatedBytes.write(to: truncatedURL)
+
+            let truncatedStore = ClipboardStore(directory: truncatedScratch.url)
+            defer { truncatedStore.close() }
+            #expect(!truncatedStore.isOpen)
+            #expect(!truncatedStore.isAvailable)
+            #expect(!truncatedStore.wasRebuilt)
+            #expect(try Data(contentsOf: truncatedURL) == truncatedBytes)
+        }
+
+        @Test func resettingAnUnreadableDatabaseMovesItAsideRebuildsAndFlagsOnlyOnce() throws {
+            let corruptBytes = Data("not a database".utf8)
+            let walBytes = Data("leftover wal".utf8)
+            let scratch = try ScratchDirectory("clipboard-reset")
+            let dbURL = scratch.url.appending(path: "clipboard.sqlite3")
+            let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+            let imagesDir = scratch.url.appending(path: "images", directoryHint: .isDirectory)
+            let pinnedBlob = imagesDir.appending(path: "pinned.png")
+            try FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+            try corruptBytes.write(to: dbURL)
+            try walBytes.write(to: walURL)
+            try Data("png".utf8).write(to: pinnedBlob)
+
+            let store = ClipboardStore(directory: scratch.url)
+            defer { store.close() }
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(!store.wasRebuilt)
+
+            #expect(store.resetDatabase())
+            #expect(store.isOpen)
+            #expect(store.isAvailable)
+            #expect(store.wasRebuilt)
+
+            let names = try FileManager.default.contentsOfDirectory(atPath: scratch.url.path)
+            let movedDBName = try #require(
+                names.first { $0.hasPrefix("clipboard.unreadable-") && $0.hasSuffix(".sqlite3") })
+            let movedDB = scratch.url.appending(path: movedDBName)
+            let movedWAL = URL(fileURLWithPath: movedDB.path + "-wal")
+            #expect(try Data(contentsOf: movedDB) == corruptBytes)
+            #expect(try Data(contentsOf: movedWAL) == walBytes)
+            #expect(FileManager.default.fileExists(atPath: pinnedBlob.path))
+
+            let reopened = ClipboardStore(directory: scratch.url)
+            defer { reopened.close() }
+            #expect(reopened.isOpen)
+            #expect(reopened.isAvailable)
+            #expect(!reopened.wasRebuilt)
+        }
+
+        @Test(.timeLimit(.minutes(1)))
+        func openingWaitsOutABriefWriteLockDuringSchemaSetup() async throws {
+            let history = try History()
+            history.add("keep me")
+            let dbPath = history.store.dbURL.path
+            history.store.close()
+            try dropPinnedIndex(at: dbPath)
+
+            let (stream, continuation) = AsyncStream.makeStream(of: Bool.self)
+            let holder = Task.detached {
+                var lockDB: OpaquePointer?
+                guard sqlite3_open_v2(dbPath, &lockDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+                    continuation.yield(false)
+                    continuation.finish()
+                    return
+                }
+                defer { sqlite3_close(lockDB) }
+                let acquired = sqlite3_exec(lockDB, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK
+                continuation.yield(acquired)
+                continuation.finish()
+                guard acquired else { return }
+                try? await Task.sleep(for: .milliseconds(200))
+                sqlite3_exec(lockDB, "ROLLBACK;", nil, nil, nil)
+            }
+
+            var iterator = stream.makeAsyncIterator()
+            try #require(await iterator.next() == true)
+
+            let reopened = history.reopen()
+            await holder.value
+            reopened.load()
+            #expect(reopened.isOpen)
+            #expect(reopened.isAvailable)
+            #expect(!reopened.wasRebuilt)
+            #expect(texts(in: reopened) == ["keep me"])
+        }
+
+        @Test func resettingInAReadOnlyDirectoryPreservesFileAndDoesNotClaimRebuild() throws {
+            let corruptBytes = Data("not a database".utf8)
+            let scratch = try ScratchDirectory("clipboard-readonly")
+            let lockedDir = scratch.url.appending(path: "locked", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+            let dbURL = lockedDir.appending(path: "clipboard.sqlite3")
+            try corruptBytes.write(to: dbURL)
+
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
+            defer {
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            }
+
+            let store = ClipboardStore(directory: lockedDir)
+            defer { store.close() }
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(!store.wasRebuilt)
+            #expect(try Data(contentsOf: dbURL) == corruptBytes)
+
+            #expect(!store.resetDatabase())
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(!store.wasRebuilt)
+            #expect(try Data(contentsOf: dbURL) == corruptBytes)
+        }
+
+        @Test func settingsIPCRoundTripsClipboardUnavailableAndResetAction() throws {
+            #expect(!MainAppStatus().clipboardUnavailable)
+            var status = MainAppStatus()
+            status.clipboardUnavailable = true
+            let decodedStatus = try JSONDecoder().decode(
+                MainAppStatus.self, from: JSONEncoder().encode(status))
+            #expect(decodedStatus.clipboardUnavailable)
+
+            let actionData = try JSONEncoder().encode(SettingsAction.resetClipboardHistory)
+            let decodedAction = try JSONDecoder().decode(SettingsAction.self, from: actionData)
+            guard case .resetClipboardHistory = decodedAction else {
+                Issue.record("Expected resetClipboardHistory action")
+                return
+            }
+            #expect(!SettingsAction.resetClipboardHistory.presentsWindow)
         }
 
         @Test func exportStreamsEveryRowExactlyOnceEvenOutsideTheResidentWindow() throws {
@@ -555,6 +707,13 @@ extension ClipboardSuite {
             let copies = ImageDerivative.all(of: blob).map(\.url)
             for copy in copies { try Data("copy".utf8).write(to: copy) }
             return copies
+        }
+
+        private func dropPinnedIndex(at dbPath: String) throws {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            try #require(sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            try #require(sqlite3_exec(db, "DROP INDEX items_pinned_at;", nil, nil, nil) == SQLITE_OK)
         }
     }
 }

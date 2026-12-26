@@ -100,7 +100,7 @@ struct ClipboardScreen: PaletteScreen {
     /// ⌘⌫ / ⌃X — the screen owns the chord whether or not a row sits under the selection.
     private func delete(at selection: Int) {
         guard let item = item(at: selection) else { return }
-        core.clipboardCoordinator.delete(item)
+        Task { await core.clipboardCoordinator.delete(item) }
     }
 
     /// ⌃⇧X — mirrors the Actions row, confirmation included; pinned entries go with the rest.
@@ -136,7 +136,10 @@ struct ClipboardScreen: PaletteScreen {
         // Empty history: centre one message across the panel, not in the list column.
         if rows.isEmpty {
             // Names the filter, so one hiding every entry doesn't read as an empty history.
-            EmptyResults(text: vm.clipboardFilter.emptyMessage)
+            EmptyResults(
+                text: store.isAvailable
+                    ? vm.clipboardFilter.emptyMessage
+                    : String(localized: "Clipboard history couldn't be opened"))
         } else {
             let selected = item(at: selection)
             HStack(spacing: 0) {
@@ -249,7 +252,7 @@ enum ClipboardActionsMenu {
                 title: String(localized: "Delete Entry"), systemImage: "trash", startsSection: true,
                 shortcut: "⌃X", isDestructive: true
             ) {
-                core.clipboardCoordinator.delete(item)
+                Task { await core.clipboardCoordinator.delete(item) }
             })
         items.append(
             PopoverMenuItem(
@@ -271,7 +274,7 @@ enum ClipboardActionsMenu {
         }
     }
 
-    private static func headerText(_ item: ClipboardItem) -> String {
+    static func headerText(_ item: ClipboardItem) -> String {
         switch item.kind {
         case .text:
             // Collapse whitespace so a multi-line copy stays a clean one-line title.
