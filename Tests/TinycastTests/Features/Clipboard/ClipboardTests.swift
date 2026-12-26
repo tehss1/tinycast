@@ -453,7 +453,25 @@ extension ClipboardSuite {
             defer { reopened.close() }
             #expect(reopened.isOpen)
             #expect(reopened.isAvailable)
-            #expect(!reopened.wasRebuilt)
+            #expect(reopened.wasRebuilt)
+        }
+
+        @Test func failedRebuildMarkerWriteKeepsTheUnreadableDatabase() throws {
+            let scratch = try ScratchDirectory("clipboard-reset-marker")
+            let dbURL = scratch.url.appending(path: "clipboard.sqlite3")
+            let corrupt = Data("not a database".utf8)
+            try corrupt.write(to: dbURL)
+            let blockedMarker = dbURL.appendingPathExtension("rebuild-pending")
+            try FileManager.default.createDirectory(at: blockedMarker, withIntermediateDirectories: false)
+            let store = ClipboardStore(directory: scratch.url)
+            defer { store.close() }
+
+            #expect(!store.resetDatabase())
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(try Data(contentsOf: dbURL) == corrupt)
+            let names = try FileManager.default.contentsOfDirectory(atPath: scratch.url.path)
+            #expect(!names.contains { $0.hasPrefix("clipboard.unreadable-") })
         }
 
         @Test func failedOpenAndClosePreserveDatabaseAndWALBytes() throws {
@@ -782,6 +800,53 @@ extension ClipboardSuite {
 
             #expect(!orphaned.contains { FileManager.default.fileExists(atPath: $0.path) })
             #expect(kept.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        }
+
+        @Test(arguments: ["ABORT", "ROLLBACK"])
+        func failedImportRollsBackAndCleansOnlyAdoptedUnusedImages(_ action: String) throws {
+            let history = try History()
+            let store = history.store
+            let bytes = Data("staged image".utf8)
+            let kept = store.imagesDir.appending(path: "kept.png")
+            let shared = store.imagesDir.appending(path: "shared.png")
+            try Data("existing image".utf8).write(to: kept)
+            let sharedRow = ClipboardItem(filePath: "/example/shared", sourceBundleID: nil)
+            let sharedPath = shared.path.replacingOccurrences(of: "'", with: "''")
+            var db: OpaquePointer?
+            defer { sqlite3_close_v2(db) }
+            try #require(sqlite3_open_v2(store.dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            try #require(sqlite3_exec(db, #"""
+                INSERT INTO items(id, kind, text, image_path, created_at)
+                VALUES ('\#(sharedRow.id.uuidString)', 'file', '/example/shared', '\#(sharedPath)', 0);
+                CREATE TRIGGER reject_import BEFORE INSERT ON items WHEN new.image_path LIKE '%/fail.png'
+                BEGIN
+                    SELECT RAISE(\#(action), 'mock insert failure');
+                END;
+                """#, nil, nil, nil) == SQLITE_OK)
+
+            let names = ["kept.png", "shared.png", "adopted.png", "fail.png", "too-late.png"]
+            let batch = try names.map { name in
+                let staged = history.directory.appending(path: name)
+                try bytes.write(to: staged)
+                return ClipboardItem(imagePath: staged.path, sourceBundleID: nil)
+            }
+            var attempted: [UUID] = []
+            let streamed = batch.lazy.map { entry in
+                attempted.append(entry.id)
+                return entry
+            }
+            let count = ClipboardStore.importStoredItems(
+                inDatabaseAt: store.dbURL, adoptingImagesInto: store.imagesDir, streamed)
+            #expect(count == nil)
+            #expect(attempted == batch.dropLast().map(\.id))
+            var stored: [UUID] = []
+            #expect(ClipboardStore.forEachStoredItem(inDatabaseAt: store.dbURL) { stored.append($0.id) })
+            #expect(stored == [sharedRow.id])
+            #expect(try Data(contentsOf: kept) == Data("existing image".utf8))
+            #expect(try Data(contentsOf: shared) == bytes)
+            let images = try FileManager.default.contentsOfDirectory(atPath: store.imagesDir.path)
+            #expect(Set(images) == ["kept.png", "shared.png"])
+            #expect(try Data(contentsOf: history.directory.appending(path: "too-late.png")) == bytes)
         }
 
         @Test func reimportingAnImageLeavesExactlyOneRowAndOneOwnedBlob() throws {

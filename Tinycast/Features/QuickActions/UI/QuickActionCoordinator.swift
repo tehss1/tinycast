@@ -527,12 +527,14 @@ final class QuickActionCoordinator {
 
     @ObservationIgnored private var pendingDeliveries = 0
 
+    private var hasPendingComposerWork: Bool {
+        running != nil || pendingSave != nil || screenshotRead != nil || pendingDeliveries > 0
+    }
+
     var blocksUnattendedUpdate: Bool {
-        let pending = running != nil || pendingSave != nil || screenshotRead != nil
-            || pendingDeliveries > 0
-        guard let state = activeComposer else { return pending }
+        guard let state = activeComposer else { return hasPendingComposerWork }
         return state.blocksUnattendedUpdate(
-            savedRecord: history.records.first { $0.id == state.historyID }, pendingWork: pending)
+            savedRecord: history.records.first { $0.id == state.historyID }, pendingWork: hasPendingComposerWork)
     }
 
     private func stopComposer() {
@@ -619,6 +621,7 @@ final class QuickActionCoordinator {
                 core.showMessage(String(localized: "Couldn't reset Composer history"), tone: .danger)
             }
             guard !Task.isCancelled else { return }
+            if history.hasLoadError { reportHistoryFailure() }
             forgetComposer()
         }
         if let note = target.note {
@@ -901,16 +904,23 @@ final class QuickActionCoordinator {
                     screenshot: deliveredState.screenshot, screenshotOffset: deliveredState.screenshotOffset,
                     onDelivered: { [weak self] in
                         guard let self else { return }
-                        if state === activeComposer { forgetComposer() }
                         if saved != nil {
                             saveHistory(deliveredState)
-                            if state.conversation.isEmpty && state.refinementInstruction.isEmpty {
-                                if !history.remove(id: state.historyID) { reportHistoryFailure() }
-                            }
+                            discardPlaceholder(afterDeliveringFrom: state)
+                        } else if state === activeComposer {
+                            forgetComposer()
                         }
                         retarget(deliveredState, to: target.text)
                     })
             })
+    }
+
+    private func discardPlaceholder(afterDeliveringFrom state: QuickActionPanelState) {
+        let pending = hasPendingComposerWork || state.isRunning || state.isAttachingScreenshot || state.screenshot != nil
+        guard let record = state.historyRecord(), history.canDiscardPlaceholder(record, pendingWork: pending)
+        else { return }
+        guard history.remove(id: state.historyID) else { return reportHistoryFailure() }
+        if state === activeComposer { forgetComposer() }
     }
 
     /// A resumed conversation keeps its saved draft boundary until a draft lands somewhere else.

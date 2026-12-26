@@ -8,6 +8,7 @@ import Observation
 final class RewriteHistoryStore {
     private(set) var records: [RewriteHistoryRecord] = []
     private(set) var needsReset = false
+    private(set) var hasLoadError = false
 
     static let retentionDays = 7
     static let retention = TimeInterval(retentionDays * 24 * 60 * 60)
@@ -85,7 +86,10 @@ final class RewriteHistoryStore {
     private func tidyAndFindFile() -> Bool {
         tidy()
         unreadableFile = FileManager.default.fileExists(atPath: fileURL.path)
-        if !unreadableFile { needsReset = false }
+        if !unreadableFile {
+            needsReset = false
+            hasLoadError = false
+        }
         return unreadableFile
     }
 
@@ -119,15 +123,21 @@ final class RewriteHistoryStore {
 
     private func open(with key: SymmetricKey?) {
         guard let key else { return }
-        guard !keyIsNew, let sealed = try? Data(contentsOf: fileURL),
-            let data = Self.opened(sealed, with: key),
-            let decoded = try? JSONDecoder().decode(DecodedRecords.self, from: data).records
-        else {
+        needsReset = false
+        hasLoadError = false
+        guard let sealed = try? Data(contentsOf: fileURL) else {
+            hasLoadError = true
+            return
+        }
+        guard !keyIsNew, let data = Self.opened(sealed, with: key) else {
             needsReset = true
             return
         }
+        guard let decoded = try? JSONDecoder().decode(DecodedRecords.self, from: data).records else {
+            hasLoadError = true
+            return
+        }
         unreadableFile = false
-        needsReset = false
         let retained = Self.retained(decoded, now: now())
         records = retained
         if retained.count != decoded.count { _ = persist(retained) }
@@ -167,12 +177,17 @@ final class RewriteHistoryStore {
 
         init(from decoder: any Decoder) throws {
             var container = try decoder.unkeyedContainer()
+            let isEmpty = container.isAtEnd
             var records: [RewriteHistoryRecord] = []
             while !container.isAtEnd {
                 let recordDecoder = try container.superDecoder()
                 if let record = try? RewriteHistoryRecord(from: recordDecoder) {
                     records.append(record)
                 }
+            }
+            guard isEmpty || !records.isEmpty else {
+                throw DecodingError.dataCorrupted(.init(
+                    codingPath: decoder.codingPath, debugDescription: "No valid Composer history records"))
             }
             self.records = records
         }
@@ -251,6 +266,16 @@ final class RewriteHistoryStore {
         return true
     }
 
+    func canDiscardPlaceholder(_ candidate: RewriteHistoryRecord, pendingWork: Bool = false) -> Bool {
+        guard !pendingWork, Self.isPlaceholder(candidate) else { return false }
+        return records.first { $0.id == candidate.id }.map(Self.isPlaceholder) ?? true
+    }
+
+    private static func isPlaceholder(_ record: RewriteHistoryRecord) -> Bool {
+        record.original.isEmpty && record.messages.isEmpty && record.pendingInstruction?.isEmpty != false
+            && record.screenshotAttached != true && record.audienceOverride == nil
+    }
+
     @discardableResult
     func remove(id: UUID) -> Bool {
         // A conversation that never saved has nothing to delete, even while saving is blocked.
@@ -267,10 +292,11 @@ final class RewriteHistoryStore {
             if unreadableFile {
                 // A file removed by hand no longer holds anything a save could overwrite.
                 let exists = FileManager.default.fileExists(atPath: fileURL.path)
-                guard !exists || isExpiredOnDisk else { return false }
+                guard !exists || (!hasLoadError && isExpiredOnDisk) else { return false }
                 if exists { try FileManager.default.removeItem(at: fileURL) }
                 unreadableFile = false
                 needsReset = false
+                hasLoadError = false
             }
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

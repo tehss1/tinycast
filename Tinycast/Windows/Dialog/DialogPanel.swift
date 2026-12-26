@@ -46,27 +46,31 @@ final class DialogPanel: NSPanel, UpdateWorkWindow, AnimatedPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        guard event.type == .keyDown, let onKey else {
+        guard event.type == .keyDown, let onKey, let key = dialogKey(for: event) else {
             super.sendEvent(event)
             return
         }
+        if !event.isARepeat { onKey(key) }
+    }
+
+    private func dialogKey(for event: NSEvent) -> Key? {
         switch Int(event.keyCode) {
         case kVK_Escape:
-            onKey(.cancel)
+            .cancel
         case kVK_Return where returnBelongsToText(event):
-            super.sendEvent(event)
+            nil
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            onKey(.confirm)
+            .confirm
         case kVK_Tab where handlesTabKey && !hasMarkedText:
-            onKey(event.modifierFlags.contains(.shift) ? .backtab : .tab)
+            event.modifierFlags.contains(.shift) ? .backtab : .tab
         case kVK_LeftArrow where handlesArrowKeys,
             kVK_DownArrow where handlesArrowKeys:
-            onKey(.decrement)
+            .decrement
         case kVK_RightArrow where handlesArrowKeys,
             kVK_UpArrow where handlesArrowKeys:
-            onKey(.increment)
+            .increment
         default:
-            super.sendEvent(event)
+            nil
         }
     }
 

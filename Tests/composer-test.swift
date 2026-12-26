@@ -219,6 +219,8 @@ struct ComposerTests {
         manualEditsJoinConversation()
         try historyIsScopedAndRecoversInput()
         try historyStorageRecoversValidRecords()
+        try historyReadFailureBlocksSavingWithoutOfferingReset()
+        try deliveringFromHistoryKeepsAScreenshotOnlyConversation()
         try historyKeyIsLazyAndWritesArePrivate()
         try historyKeyWaitsOffTheMainActor()
         try updatedThreadKeepsConversation()
@@ -1484,10 +1486,15 @@ struct ComposerTests {
         unreadable.load()
         expect(unreadable.records.isEmpty && FileManager.default.fileExists(atPath: file.path),
             "an authenticated file with invalid JSON is left intact")
+        expect(!unreadable.needsReset && unreadable.hasLoadError,
+            "an authenticated file with invalid JSON reports a load error without offering a reset")
+        expect(!unreadable.save(record), "invalid JSON blocks saves")
+        expect((try? Data(contentsOf: file)) == malformedData, "invalid JSON keeps the original sealed bytes")
 
         let wrongKey = SymmetricKey(size: .bits256)
         let unauthenticated = RewriteHistoryStore(directory: directory, key: { wrongKey }, now: { timestamp })
         unauthenticated.load()
+        expect(unauthenticated.needsReset, "failed decryption offers a reset")
         let before = try Data(contentsOf: file)
         expect(!unauthenticated.save(record),
             "a file that fails AES-GCM authentication blocks saves")
@@ -1519,6 +1526,47 @@ struct ComposerTests {
         existing.load()
         expect((try? Data(contentsOf: file)) == kept,
             "an existing key that cannot open the file leaves it intact")
+    }
+
+    static func historyReadFailureBlocksSavingWithoutOfferingReset() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComposerHistoryReadFailure-\(UUID())")
+        let file = directory.appendingPathComponent("rewrite-history.sealed")
+        let inaccessible = file.appendingPathComponent("keep")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bytes = Data("kept".utf8)
+        try bytes.write(to: inaccessible)
+        let store = RewriteHistoryStore(directory: directory, key: { historyKey })
+        store.load()
+        let state = QuickActionPanelState(action: .rewrite, original: "Draft",
+            targetLanguage: .init(identifier: "en"), awaitsWritingInstruction: true)
+
+        expect(!store.needsReset, "read failures do not offer a reset")
+        expect(store.hasLoadError, "read failures are reported")
+        expect(!store.save(state.historyRecord()!), "read failures block a save")
+        _ = store.resetUnreadableHistory()
+        expect((try? Data(contentsOf: inaccessible)) == bytes, "a read failure preserves the existing file")
+    }
+
+    static func deliveringFromHistoryKeepsAScreenshotOnlyConversation() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComposerHistoryScreenshot-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = RewriteHistoryStore(directory: directory, key: { historyKey })
+        let state = QuickActionPanelState(action: .rewrite, original: "",
+            targetLanguage: .init(identifier: "en"), awaitsWritingInstruction: true)
+        let blank = state.historyRecord()!
+        expect(history.canDiscardPlaceholder(blank), "a blank idle placeholder can be removed")
+        expect(!history.canDiscardPlaceholder(blank, pendingWork: true), "pending work keeps the placeholder")
+        state.refinementInstruction = "Typed text"
+        expect(!history.canDiscardPlaceholder(state.historyRecord()!), "typed text keeps the conversation")
+        state.refinementInstruction = ""
+        state.setScreenshot(.init(png: Data([1]), pixelWidth: 1, pixelHeight: 1, width: 1, height: 1))
+        let attached = state.historyRecord()!
+        expect(!history.canDiscardPlaceholder(attached), "a screenshot keeps a conversation with no messages")
+        expect(history.save(attached), "the screenshot metadata saves")
+        expect(!history.canDiscardPlaceholder(blank), "a stored attachment keeps the record even if live state is blank")
     }
 
     static func historyKeyIsLazyAndWritesArePrivate() throws {

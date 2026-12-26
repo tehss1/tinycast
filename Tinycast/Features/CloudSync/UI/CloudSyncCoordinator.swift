@@ -106,7 +106,17 @@ final class CloudSyncCoordinator {
 
     func refresh() {
         guard let session else { return applyEnabled() }
-        Task { await session.fetch() }
+        Task { await refresh(session) }
+    }
+
+    private func refresh(_ session: CloudSyncSession, syncsLocalChanges: Bool = false) async {
+        guard session === self.session else { return }
+        if Self.forgetRebuiltClipboard(core.clipboardStore, in: store) {
+            await session.join()
+        } else {
+            if syncsLocalChanges { await session.syncAll() }
+            await session.fetch()
+        }
     }
 
     func flush() {
@@ -175,7 +185,7 @@ final class CloudSyncCoordinator {
             observeFolders(generation: generation)
             observeWake()
             startRefreshing()
-            forgetRebuiltClipboard()
+            Self.forgetRebuiltClipboard(core.clipboardStore, in: store)
             await session.start(database: container.privateCloudDatabase)
             refreshCounts()
         }
@@ -280,7 +290,7 @@ final class CloudSyncCoordinator {
                 observeFolders(generation: generation)
                 let notesMoved = folders.0 != self.core.settings.notesFolder
                 let snippetsMoved = folders.1 != self.core.settings.snippetsFolder
-                let rebuilt = forgetRebuiltClipboard()
+                let rebuilt = Self.forgetRebuiltClipboard(core.clipboardStore, in: store)
                 guard notesMoved || snippetsMoved || rebuilt else { return }
                 store.update { state in
                     if notesMoved { state.ledger.forget(.notes) }
@@ -292,13 +302,9 @@ final class CloudSyncCoordinator {
     }
 
     @discardableResult
-    private func forgetRebuiltClipboard() -> Bool {
-        guard core.clipboardStore.wasRebuilt else { return false }
-        core.clipboardStore.wasRebuilt = false
-        store.update { state in
-            state.ledger.forget(.clipboardText)
-            state.ledger.forget(.clipboardImages)
-        }
+    static func forgetRebuiltClipboard(_ clipboard: ClipboardStore, in store: CloudSyncStateStore) -> Bool {
+        guard clipboard.wasRebuilt else { return false }
+        if store.forgetClipboardForRebuild() { clipboard.clearRebuildMarker() }
         return true
     }
 
@@ -320,9 +326,8 @@ final class CloudSyncCoordinator {
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.refreshInterval)
-                guard !Task.isCancelled, let session = self?.session else { return }
-                await session.syncAll()
-                await session.fetch()
+                guard !Task.isCancelled, let self, let session else { return }
+                await refresh(session, syncsLocalChanges: true)
             }
         }
     }

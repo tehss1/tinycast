@@ -38,8 +38,10 @@ final class ClipboardSyncSource: SyncSource {
     }
 
     func snapshot() async -> [String: String]? {
-        guard isActive(), store.isOpen,
-            let rows = await Self.rows(of: kind, in: store.dbURL, imagesDir: store.imagesDir)
+        let generation = store.captureGeneration
+        guard isActive(), store.isOpen, !store.wasRebuilt,
+            let rows = await Self.rows(of: kind, in: store.dbURL, imagesDir: store.imagesDir),
+            isActive(), store.isOpen, !store.wasRebuilt, generation == store.captureGeneration
         else { return nil }
         held = rows
         return rows.compactMapValues { Self.representative(of: $0).map(Self.version) }

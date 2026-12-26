@@ -32,6 +32,93 @@ struct CloudSyncTests {
         #expect(source.category(of: "k") == category)
     }
 
+    @MainActor
+    @Test func clipboardResetPausesSnapshotsUntilTheLedgerResetReachesDisk() async throws {
+        let scratch = try ScratchDirectory("clipboard-ledger-write")
+        let clipboardDirectory = scratch.url.appending(path: "clipboard")
+        let syncDirectory = scratch.url.appending(path: "sync")
+        let sync = CloudSyncStateStore(directory: syncDirectory)
+        seedClipboardLedger(sync)
+        sync.flush()
+        let clipboard = try resetClipboard(in: clipboardDirectory)
+        defer { clipboard.close() }
+
+        let backup = scratch.url.appending(path: "held-sync")
+        try FileManager.default.moveItem(at: syncDirectory, to: backup)
+        try Data("blocks state directory creation".utf8).write(to: syncDirectory)
+        #expect(CloudSyncCoordinator.forgetRebuiltClipboard(clipboard, in: sync))
+        #expect(clipboard.wasRebuilt)
+        let source = ClipboardSyncSource(.text, store: clipboard, isActive: { true })
+        let images = ClipboardSyncSource(.image, store: clipboard, isActive: { true })
+        #expect(await source.snapshot() == nil)
+        #expect(await images.snapshot() == nil)
+
+        try FileManager.default.removeItem(at: syncDirectory)
+        try FileManager.default.moveItem(at: backup, to: syncDirectory)
+        let reopened = ClipboardStore(directory: clipboardDirectory)
+        defer { reopened.close() }
+        let relaunchedSync = CloudSyncStateStore(directory: syncDirectory)
+        #expect(reopened.wasRebuilt)
+        #expect(relaunchedSync.state.ledger.joined == [.clipboardText, .clipboardImages, .notes])
+        #expect(CloudSyncCoordinator.forgetRebuiltClipboard(reopened, in: relaunchedSync))
+        #expect(!reopened.wasRebuilt)
+        let persisted = CloudSyncStateStore(directory: syncDirectory)
+        #expect(persisted.state.ledger.joined == [.notes])
+        #expect(persisted.state.ledger.entries.values.allSatisfy { $0.source == .notes })
+        #expect(persisted.state.ledger.entries.count == 1)
+        let recovered = ClipboardSyncSource(.text, store: reopened, isActive: { true })
+        #expect(await recovered.snapshot() == [:])
+    }
+
+    @MainActor
+    @Test func restartBetweenLedgerWriteAndMarkerRemovalReplaysTheResetOnce() throws {
+        let scratch = try ScratchDirectory("clipboard-ledger-relaunch")
+        let clipboardDirectory = scratch.url.appending(path: "clipboard")
+        let syncDirectory = scratch.url.appending(path: "sync")
+        let sync = CloudSyncStateStore(directory: syncDirectory)
+        seedClipboardLedger(sync)
+        sync.flush()
+        let clipboard = try resetClipboard(in: clipboardDirectory)
+        try #require(sync.forgetClipboardForRebuild())
+        #expect(clipboard.wasRebuilt)
+        clipboard.close()
+
+        let reopened = ClipboardStore(directory: clipboardDirectory)
+        defer { reopened.close() }
+        let relaunchedSync = CloudSyncStateStore(directory: syncDirectory)
+        #expect(relaunchedSync.state.ledger.joined == [.notes])
+        #expect(reopened.wasRebuilt)
+        #expect(CloudSyncCoordinator.forgetRebuiltClipboard(reopened, in: relaunchedSync))
+        #expect(!CloudSyncCoordinator.forgetRebuiltClipboard(reopened, in: relaunchedSync))
+        let afterRecovery = ClipboardStore(directory: clipboardDirectory)
+        defer { afterRecovery.close() }
+        #expect(!afterRecovery.wasRebuilt)
+    }
+
+    @MainActor
+    private func resetClipboard(in directory: URL) throws -> ClipboardStore {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("not SQLite".utf8).write(to: directory.appending(path: "clipboard.sqlite3"))
+        let clipboard = ClipboardStore(directory: directory)
+        try #require(!clipboard.isOpen)
+        try #require(clipboard.resetDatabase())
+        return clipboard
+    }
+
+    @MainActor
+    private func seedClipboardLedger(_ sync: CloudSyncStateStore) {
+        sync.update { state in
+            state.ledger.join([.clipboardText, .clipboardImages, .notes])
+            for source in [SyncSourceID.clipboardText, .clipboardImages, .notes] {
+                let key = "stored"
+                let name = source.recordName(for: key)
+                _ = state.ledger.record([key: "v1"], of: source, now: start, includes: includesAll)
+                _ = state.ledger.willSend(name)
+                state.ledger.didSave(name, systemFields: fields, changeTag: tag)
+            }
+        }
+    }
+
     @Test func removingAnItemThatNeverUploadedCancelsItsPendingSave() {
         var ledger = joinedNotes()
         let record = SyncSourceID.notes.recordName(for: "a.md")
