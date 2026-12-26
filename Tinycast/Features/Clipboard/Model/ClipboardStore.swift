@@ -208,7 +208,7 @@ final class ClipboardStore {
     /// False when opening failed; the file stays untouched until a confirmed reset.
     private(set) var isAvailable = true
     /// Set when a confirmed reset replaces an unreadable file; iCloud Sync clears it after merging.
-    var wasRebuilt = false
+    private(set) var wasRebuilt = false
 
     /// One-entry memo so repeated renders reuse the FTS result; cleared when `items` changes.
     @ObservationIgnored private var searchCache:
@@ -308,6 +308,7 @@ final class ClipboardStore {
         let base = directory ?? Self.defaultDirectory
         imagesDir = base.appendingPathComponent("images", isDirectory: true)
         dbURL = base.appendingPathComponent("clipboard.sqlite3")
+        wasRebuilt = Self.hasRebuildMarker(at: rebuildMarkerURL)
         if opensDatabase { open() }
     }
 
@@ -334,6 +335,12 @@ final class ClipboardStore {
             load()
             return true
         }
+        do {
+            try Data().write(to: rebuildMarkerURL, options: .atomic)
+        } catch {
+            return false
+        }
+        wasRebuilt = true
         setTextSearchEnabled(false)
         extractionGeneration = UUID()
         captureGeneration = UUID()
@@ -350,8 +357,33 @@ final class ClipboardStore {
             return false
         }
         isAvailable = true
-        wasRebuilt = true
         return true
+    }
+
+    private var rebuildMarkerURL: URL { dbURL.appendingPathExtension("rebuild-pending") }
+
+    private static func hasRebuildMarker(at url: URL) -> Bool {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return false
+        } catch {
+            return true
+        }
+    }
+
+    func clearRebuildMarker() {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: rebuildMarkerURL.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { return }
+            try FileManager.default.removeItem(at: rebuildMarkerURL)
+        } catch let error as CocoaError {
+            guard error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile else { return }
+        } catch {
+            return
+        }
+        wasRebuilt = false
     }
 
     /// Every accessor is statement-guarded, so a closed store answers as an empty history.

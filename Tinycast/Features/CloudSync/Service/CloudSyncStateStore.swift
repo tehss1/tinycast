@@ -1,6 +1,7 @@
 import CloudKit
 import Foundation
 import OSLog
+import os
 
 @MainActor
 final class CloudSyncStateStore {
@@ -41,6 +42,8 @@ final class CloudSyncStateStore {
     private(set) var state: State
     private let directory: URL
     private var saveTask: Task<Void, Never>?
+    private var saveRevision = 0
+    private let saveOrder = OSAllocatedUnfairLock(initialState: 0)
 
     init(
         directory: URL = AppPaths.applicationSupport().appending(
@@ -79,9 +82,22 @@ final class CloudSyncStateStore {
 
     func flush() {
         guard saveTask != nil else { return }
+        _ = saveImmediately()
+    }
+
+    func forgetClipboardForRebuild() -> Bool {
+        state.ledger.forget(.clipboardText)
+        state.ledger.forget(.clipboardImages)
+        // The saved engine also holds a change cursor and pending writes from the old history.
+        state.engine = nil
+        return saveImmediately()
+    }
+
+    private func saveImmediately() -> Bool {
         saveTask?.cancel()
         saveTask = nil
-        Self.write(state, to: directory)
+        saveRevision += 1
+        return Self.write(state, to: directory, revision: saveRevision, saveOrder: saveOrder)
     }
 
     // MARK: Deferred arrivals
@@ -132,25 +148,37 @@ final class CloudSyncStateStore {
             try? await Task.sleep(for: Self.saveDelay)
             guard !Task.isCancelled, let self else { return }
             saveTask = nil
-            await Self.writeOffMain(state, to: directory)
+            saveRevision += 1
+            await Self.writeOffMain(state, to: directory, revision: saveRevision, saveOrder: saveOrder)
         }
     }
 
     @concurrent
-    private static func writeOffMain(_ state: State, to directory: URL) async {
-        write(state, to: directory)
+    private static func writeOffMain(
+        _ state: State, to directory: URL, revision: Int, saveOrder: OSAllocatedUnfairLock<Int>
+    ) async {
+        _ = write(state, to: directory, revision: revision, saveOrder: saveOrder)
     }
 
-    private nonisolated static func write(_ state: State, to directory: URL) {
-        do {
-            try FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            let url = directory.appending(path: "state.json")
-            try JSONEncoder().encode(state).write(to: url, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        } catch {
-            logger.error("Saving sync state failed: \(String(describing: error), privacy: .public)")
+    private nonisolated static func write(
+        _ state: State, to directory: URL, revision: Int, saveOrder: OSAllocatedUnfairLock<Int>
+    ) -> Bool {
+        saveOrder.withLock { latest in
+            // An older delayed write must not put a forgotten ledger back on disk.
+            guard revision > latest else { return false }
+            latest = revision
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+                let url = directory.appending(path: "state.json")
+                try JSONEncoder().encode(state).write(to: url, options: [.atomic])
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                return true
+            } catch {
+                logger.error("Saving sync state failed: \(String(describing: error), privacy: .public)")
+                return false
+            }
         }
     }
 }

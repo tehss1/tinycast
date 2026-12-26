@@ -453,7 +453,25 @@ extension ClipboardSuite {
             defer { reopened.close() }
             #expect(reopened.isOpen)
             #expect(reopened.isAvailable)
-            #expect(!reopened.wasRebuilt)
+            #expect(reopened.wasRebuilt)
+        }
+
+        @Test func failedRebuildMarkerWriteKeepsTheUnreadableDatabase() throws {
+            let scratch = try ScratchDirectory("clipboard-reset-marker")
+            let dbURL = scratch.url.appending(path: "clipboard.sqlite3")
+            let corrupt = Data("not a database".utf8)
+            try corrupt.write(to: dbURL)
+            let blockedMarker = dbURL.appendingPathExtension("rebuild-pending")
+            try FileManager.default.createDirectory(at: blockedMarker, withIntermediateDirectories: false)
+            let store = ClipboardStore(directory: scratch.url)
+            defer { store.close() }
+
+            #expect(!store.resetDatabase())
+            #expect(!store.isOpen)
+            #expect(!store.isAvailable)
+            #expect(try Data(contentsOf: dbURL) == corrupt)
+            let names = try FileManager.default.contentsOfDirectory(atPath: scratch.url.path)
+            #expect(!names.contains { $0.hasPrefix("clipboard.unreadable-") })
         }
 
         @Test func failedOpenAndClosePreserveDatabaseAndWALBytes() throws {
