@@ -97,7 +97,7 @@ struct QuickActionHistorySidebar: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .onRightClick(perform: onActions)
-            .accessibilityAction(named: "Delete Conversation", onDelete)
+            .accessibilityAction(named: Text("Delete Conversation"), onDelete)
             .onHover { hovered = $0 }
         }
 

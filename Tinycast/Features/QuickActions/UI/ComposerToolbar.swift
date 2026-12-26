@@ -126,8 +126,8 @@ struct ComposerToolbar: View {
                 title: String(localized: "New Conversation"), systemImage: "square.and.pencil",
                 isEnabled: !state.isRunning && !state.isAttachingScreenshot
             ) { coordinator.newComposerConversation(from: state) }, PopoverMenuItem(
-                title: "Delete Conversation", systemImage: "trash", isDestructive: true
-            ) { coordinator.deleteComposerConversation(id, from: state) }]
+                title: String(localized: "Delete Conversation"), systemImage: "trash", isDestructive: true
+            ) { Task { await coordinator.deleteComposerConversation(id, from: state) } }]
         case .context, nil: return []
         }
     }

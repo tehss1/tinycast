@@ -10,6 +10,7 @@ final class QuickActionPanelController: NSObject, NSWindowDelegate {
     private var onRetranslate: ((Locale.Language) -> Void)?
     private var onDismiss: (() -> Void)?
     private var selectedOutput = ""
+    var isShowingDialog: () -> Bool = { false }
 
     /// Clear of the pointer, so the panel never opens under the hand that summoned it.
     private static let cursorOffset: CGFloat = 12
@@ -95,8 +96,13 @@ final class QuickActionPanelController: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
-    func dismiss(preservingDraft: Bool = true) {
-        guard let closing = panel else { return }
+    func refocus(ifPresenting expectedState: QuickActionPanelState) {
+        guard state === expectedState, !isShowingDialog() else { return }
+        panel?.makeKeyAndOrderFront(nil)
+    }
+
+    func dismiss(preservingDraft: Bool = true, ifPresenting expectedState: QuickActionPanelState? = nil) {
+        guard let closing = panel, expectedState == nil || state === expectedState else { return }
         let preserveDraft = preservingDraft ? onDismiss : nil
         panel = nil
         state = nil
@@ -188,7 +194,7 @@ final class QuickActionPanelController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowDidResignKey(_ notification: Notification) {
-        guard let panel, notification.object as? NSWindow === panel else { return }
+        guard let panel, notification.object as? NSWindow === panel, !isShowingDialog() else { return }
         dismiss()
     }
 }

@@ -185,9 +185,10 @@ selectable Markdown renderer with AI Chat.
   excluded from backups. Saves stage the encrypted file with owner-only permissions and backup exclusion before
   atomically replacing the destination, so a failed save leaves the previous file intact. An
   unexpired file that cannot be read or authenticated is preserved and blocks writes, so an
-  unexpected key cannot replace unread history with an empty list. Two cases end that block early:
-  the file is removed by hand, or Keychain had no key and `RewriteHistoryKey.lookup()` just created
-  one, which cannot have sealed it; that orphaned file is deleted. Inside an authenticated file,
+  unexpected key cannot replace unread history with an empty list. If the available Keychain key
+  cannot unlock saved history, Composer asks once per launch before removing the old file.
+  Cancel keeps the file and leaves saves blocked while it remains. An unavailable Keychain key
+  does not trigger the reset prompt. Inside an authenticated file,
   individual malformed records are skipped rather than discarding the rest.
   A file last written more than seven days ago is deleted at launch without its key, since every
   save rewrites it. Running Composer again on the same Outlook email restores its transcript. When
@@ -221,6 +222,8 @@ selectable Markdown renderer with AI Chat.
   Typing does not extend retention, and typing in a conversation that expired while its panel was
   open or dismissed never saves it again; only a conversation that was never saved, such as a
   caret-first request before its first send, is created by autosave. In-flight requests remain recoverable until generation succeeds.
+  An untouched blank Composer or an expired conversation with no unsent instruction, screenshot
+  or pending work lets unattended updates proceed once its panel is dismissed.
   New emails without quoted history match only by the native Outlook editor identity.
   Recreating that editor, including restarting Outlook, may prevent an automatic match.
   Matching text alone in another app never restores an Outlook conversation.
@@ -235,8 +238,8 @@ selectable Markdown renderer with AI Chat.
   Right-clicking a sidebar row,
   or pressing ⌘⌫ while the request field is not being edited, opens the shown conversation's
   conversation menu, with New Conversation and Delete Conversation. VoiceOver also offers deletion
-  on each row. Deleting the active conversation also closes its panel, even when history could not
-  be saved. Composer captures the Outlook editor and draft boundary even with email context off;
+  on each row. Each route asks before deleting and identifies the conversation. Deleting the active
+  conversation closes its panel, even when history could not be saved. Composer captures the Outlook editor and draft boundary even with email context off;
   headers and quoted messages are not added to the model request in that mode, and history is
   not resumed then, since an editor identity alone cannot tell a new email from a closed one. The
   capture happens before the first-use Keychain wait so its prompt cannot steal the editor focus.

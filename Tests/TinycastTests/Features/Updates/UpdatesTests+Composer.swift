@@ -1,9 +1,39 @@
 import Foundation
+import SwiftUI
 import Testing
 
 @testable import Tinycast
 
 extension UpdatesSuite.UpdatesTests {
+    @Test @MainActor func updateTokenRemovalWaitsForConfirmation() throws {
+        let scratch = try ScratchDirectory()
+        let storedMarker = scratch.url.appending(path: "stored")
+        try Data().write(to: storedMarker)
+        let removal = UpdateTokenRemoval(
+            isTokenStored: { FileManager.default.fileExists(atPath: storedMarker.path) },
+            removeToken: { try FileManager.default.removeItem(at: storedMarker) })
+        let mounted = MountedView(
+            Form { UpdateTokenRow(removal: removal) }
+                .formStyle(.grouped)
+                .environment(SettingsNavigationState(tab: .general)),
+            height: 180)
+        removal.refresh()
+        try #require(removal.isStored)
+
+        removal.request()
+        #expect(removal.isConfirming)
+        #expect(FileManager.default.fileExists(atPath: storedMarker.path))
+        removal.answer(confirmed: false)
+        #expect(!removal.isConfirming && removal.isStored)
+        #expect(FileManager.default.fileExists(atPath: storedMarker.path))
+
+        removal.request()
+        removal.answer(confirmed: true)
+        #expect(!removal.isConfirming && !removal.isStored)
+        #expect(!FileManager.default.fileExists(atPath: storedMarker.path))
+        mounted.render()
+    }
+
     @Test func guardsReleaseTriggers() {
         let now = Date(timeIntervalSince1970: 1000)
         func accepts(

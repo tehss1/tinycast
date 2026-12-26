@@ -5,6 +5,166 @@ import Testing
 @testable import Tinycast
 
 extension QuickActionsSuite.QuickActionTests {
+    @Test func deletingAConversationRequiresConfirmationAndPreservesStateOnCancel() async throws {
+        let fixture = try ConversationDeletionFixture()
+        let state = fixture.active
+        let records = fixture.history.records
+        let bytes = try Data(contentsOf: fixture.file)
+        let result = await QuickActionCoordinator.requestConversationDeletion(
+            state.historyID, from: state, history: fixture.history,
+            confirm: { _, _, _, _ in
+                #expect(fixture.history.records == records)
+                return false
+            }, activeComposer: { state }, discard: { _ in
+                Issue.record("The active Composer was discarded on cancel")
+            })
+
+        guard case .cancelled = result else {
+            Issue.record("Cancel must leave the conversation open")
+            return
+        }
+        #expect(fixture.history.records == records)
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+        #expect(state.refinementInstruction == "Unsent edit")
+        #expect(state.viewedHistoryID == fixture.saved.historyID)
+    }
+
+    @Test func confirmingConversationDeleteRemovesOnlyTheTargetAndClosesOnlyWhenActive() async throws {
+        let fixture = try ConversationDeletionFixture()
+        let state = fixture.active
+
+        let savedResult = await QuickActionCoordinator.requestConversationDeletion(
+            fixture.saved.historyID, from: state, history: fixture.history,
+            confirm: { _, message, _, _ in
+                #expect(message?.contains("Earlier draft") == true)
+                #expect(fixture.history.records.count == 2)
+                state.viewedHistoryID = state.historyID
+                return true
+            }, activeComposer: { state }, discard: { _ in
+                Issue.record("The active Composer was discarded when deleting a saved row")
+            })
+        guard case .deleted = savedResult else {
+            Issue.record("Deleting a saved row must leave the active Composer open")
+            return
+        }
+        #expect(fixture.history.records.map(\.id) == [state.historyID])
+
+        var discarded: QuickActionPanelState?
+        let activeResult = await QuickActionCoordinator.requestConversationDeletion(
+            state.historyID, from: state, history: fixture.history,
+            confirm: { _, _, _, _ in true }, activeComposer: { state },
+            discard: { discarded = $0 })
+        guard case .deleted = activeResult else {
+            Issue.record("The active conversation was not deleted")
+            return
+        }
+        #expect(discarded === state)
+        #expect(fixture.history.records.isEmpty)
+    }
+
+    @Test func confirmingDeletionLeavesAReplacementComposerAndItsGenerationAlone() async throws {
+        let fixture = try ConversationDeletionFixture()
+        var active = fixture.active
+
+        let result = await QuickActionCoordinator.requestConversationDeletion(
+            fixture.active.historyID, from: fixture.active, history: fixture.history,
+            confirm: { _, _, _, _ in
+                active = fixture.saved
+                active.restart()
+                #expect(active.isRunning)
+                return true
+            }, activeComposer: { active }, discard: { _ in
+                Issue.record("The replacement Composer was discarded")
+            })
+
+        guard case .deleted = result else {
+            Issue.record("The replacement Composer must stay open")
+            return
+        }
+        #expect(fixture.history.records.map(\.id) == [fixture.saved.historyID])
+        #expect(active === fixture.saved && active.isRunning)
+    }
+
+    @Test func newKeyPreservesExistingHistoryUntilConfirmedReset() async throws {
+        let fixture = try ConversationDeletionFixture()
+        let record = try #require(fixture.history.records.first)
+        let bytes = try Data(contentsOf: fixture.file)
+        let newKey = SymmetricKey(size: .bits256)
+        let reopened = RewriteHistoryStore(directory: fixture.file.deletingLastPathComponent(),
+            keyLookup: { (newKey, true) })
+        await reopened.loadOnFirstUse()
+        #expect(reopened.needsReset)
+        #expect(!reopened.save(record))
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+
+        let prompt = QuickActionCoordinator.HistoryResetPrompt()
+        var cancellations = 0
+        for _ in 0..<2 {
+            await prompt.offer(for: reopened, confirm: { _, _, _, _ in
+                cancellations += 1
+                return false
+            }, onFailure: { Issue.record("Cancel attempted a reset") })
+        }
+        #expect(cancellations == 1)
+        #expect(reopened.needsReset)
+        #expect(!reopened.save(record))
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+
+        let nextLaunch = QuickActionCoordinator.HistoryResetPrompt()
+        await nextLaunch.offer(for: reopened, confirm: { _, _, _, _ in
+            #expect((try? Data(contentsOf: fixture.file)) == bytes)
+            return true
+        }, onFailure: { Issue.record("Confirmed reset failed") })
+        #expect(!FileManager.default.fileExists(atPath: fixture.file.path))
+        #expect(!reopened.needsReset)
+        #expect(reopened.save(record))
+    }
+
+    @Test func temporaryHistoryKeyFailureNeverOffersReset() async throws {
+        let fixture = try ConversationDeletionFixture()
+        let record = try #require(fixture.history.records.first)
+        let bytes = try Data(contentsOf: fixture.file)
+        let unavailable = RewriteHistoryStore(directory: fixture.file.deletingLastPathComponent(),
+            keyLookup: { nil })
+        await unavailable.loadOnFirstUse()
+
+        let prompt = QuickActionCoordinator.HistoryResetPrompt()
+        await prompt.offer(for: unavailable, confirm: { _, _, _, _ in
+            Issue.record("An unavailable key offered to reset history")
+            return false
+        }, onFailure: { Issue.record("An unavailable key attempted a reset") })
+        #expect(!unavailable.needsReset)
+        #expect(!unavailable.save(record))
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+    }
+
+    @MainActor
+    private struct ConversationDeletionFixture {
+        private let directory: ScratchDirectory
+        let file: URL
+        let history: RewriteHistoryStore
+        let active: QuickActionPanelState
+        let saved: QuickActionPanelState
+
+        init() throws {
+            let directory = try ScratchDirectory()
+            self.directory = directory
+            file = directory.url.appending(path: "rewrite-history.sealed")
+            let key = SymmetricKey(size: .bits256)
+            history = RewriteHistoryStore(directory: directory.url, key: { key })
+            active = QuickActionPanelState(action: .rewrite, original: "Current draft",
+                targetLanguage: .init(identifier: "en"), awaitsWritingInstruction: true)
+            saved = QuickActionPanelState(action: .rewrite, original: "Earlier draft",
+                targetLanguage: .init(identifier: "en"), awaitsWritingInstruction: true)
+            for state in [active, saved] {
+                let record = try #require(state.historyRecord())
+                try #require(history.save(record))
+            }
+            active.refinementInstruction = "Unsent edit"
+            active.viewedHistoryID = saved.historyID
+        }
+    }
+
     @Test func composerModelsFollowCatalog() {
         let efforts = [ChatGPTSubscription.Effort(id: "low", detail: nil),
                        ChatGPTSubscription.Effort(id: "medium", detail: nil)]

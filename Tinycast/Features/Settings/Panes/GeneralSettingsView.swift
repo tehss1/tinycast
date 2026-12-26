@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 struct GeneralSettingsView: View {
@@ -193,19 +194,23 @@ struct GeneralSettingsView: View {
 }
 
 /// Only a build that updates from its own repository can need a token to read it.
-private struct UpdateTokenRow: View {
+struct UpdateTokenRow: View {
     @State private var token = ""
-    @State private var isStored = false
-    @State private var problem: String?
+    @State private var removal: UpdateTokenRemoval
+
+    init(removal: UpdateTokenRemoval = UpdateTokenRemoval()) {
+        _removal = State(initialValue: removal)
+    }
 
     private var entry: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
+        @Bindable var removal = removal
         LabeledContent {
             HStack(spacing: Theme.Spacing.sm) {
                 RevealableSecureField(
                     title: "Update token", text: $token,
-                    prompt: Text(isStored ? "Stored in Keychain" : "GitHub token")
+                    prompt: Text(removal.isStored ? "Stored in Keychain" : "GitHub token")
                 )
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
@@ -213,15 +218,25 @@ private struct UpdateTokenRow: View {
                 .onSubmit(save)
                 Button("Save", action: save)
                     .disabled(entry.isEmpty)
-                if isStored {
-                    Button("Remove", action: remove)
+                if removal.isStored {
+                    Button("Remove…", role: .destructive, action: removal.request)
                 }
             }
         } label: {
             SettingsRowTitle(.generalGeneral, "Update token")
-            Text(problem ?? "Read-only GitHub access to \(ReleaseFeed.repository), kept in Keychain.")
+            Text(removal.problem ?? "Read-only GitHub access to \(ReleaseFeed.repository), kept in Keychain.")
         }
-        .onAppear { isStored = UpdateToken.isStored }
+        .confirmationDialog(
+            "Remove update token?",
+            isPresented: $removal.isConfirming,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Token", role: .destructive) { removal.answer(confirmed: true) }
+            Button("Cancel", role: .cancel) { removal.answer(confirmed: false) }
+        } message: {
+            Text("The GitHub update token for \(ReleaseFeed.repository) will be deleted from your login Keychain.")
+        }
+        .onAppear(perform: removal.refresh)
     }
 
     private func save() {
@@ -229,20 +244,49 @@ private struct UpdateTokenRow: View {
         do {
             try UpdateToken.save(entry)
             token = ""
-            isStored = true
-            problem = nil
+            removal.isStored = true
+            removal.problem = nil
         } catch {
-            problem = "Keychain did not accept the token: \(error.localizedDescription)"
+            removal.problem = "Keychain did not accept the token: \(error.localizedDescription)"
         }
     }
+}
 
-    private func remove() {
+@MainActor
+@Observable
+final class UpdateTokenRemoval {
+    var isStored = false
+    var isConfirming = false
+    var problem: String?
+
+    private let isTokenStored: () -> Bool
+    private let removeToken: () throws -> Void
+
+    init(
+        isTokenStored: @escaping () -> Bool = { UpdateToken.isStored },
+        removeToken: @escaping () throws -> Void = UpdateToken.remove
+    ) {
+        self.isTokenStored = isTokenStored
+        self.removeToken = removeToken
+    }
+
+    func refresh() {
+        isStored = isTokenStored()
+    }
+
+    func request() {
+        isConfirming = true
+    }
+
+    func answer(confirmed: Bool) {
+        isConfirming = false
+        guard confirmed else { return }
         do {
-            try UpdateToken.remove()
+            try removeToken()
             isStored = false
             problem = nil
         } catch {
-            problem = "Keychain did not remove the token: \(error.localizedDescription)"
+            problem = String(localized: "Keychain did not remove the token: \(error.localizedDescription)")
         }
     }
 }

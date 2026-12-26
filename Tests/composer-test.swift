@@ -46,6 +46,32 @@ struct ComposerTests {
         expect(savedState.blocksUnattendedUpdate(savedRecord: savedRecord), "failed save blocks")
         savedState.lastHistorySaveFailed = false
         expect(savedState.blocksUnattendedUpdate(savedRecord: nil), "missing history blocks")
+        let blank = QuickActionPanelState(action: .rewrite, original: "",
+            targetLanguage: .init(identifier: "en"), awaitsWritingInstruction: true)
+        expect(!blank.blocksUnattendedUpdate(savedRecord: nil), "untouched blank Composer permits update")
+        blank.refinementInstruction = "Draft reply"
+        expect(blank.blocksUnattendedUpdate(savedRecord: nil), "unsaved first instruction blocks update")
+        blank.refinementInstruction = ""
+        blank.audienceOverride = .internalRecipients
+        expect(blank.blocksUnattendedUpdate(savedRecord: nil), "unsaved audience blocks update")
+        blank.audienceOverride = nil
+        blank.setScreenshot(.init(png: Data([1]), pixelWidth: 1, pixelHeight: 1, width: 1, height: 1))
+        expect(blank.blocksUnattendedUpdate(savedRecord: nil), "unsaved screenshot blocks update")
+        blank.setScreenshot(nil)
+        expect(blank.blocksUnattendedUpdate(savedRecord: nil, pendingWork: true), "pending work blocks update")
+        blank.lastHistorySaveFailed = true
+        expect(blank.blocksUnattendedUpdate(savedRecord: nil), "failed first save blocks update")
+
+        let expired = QuickActionPanelState(restoring: savedRecord, context: nil,
+            targetLanguage: .init(identifier: "en"), insertsAtCaret: true)
+        expect(!expired.blocksUnattendedUpdate(savedRecord: nil), "expired history alone permits update")
+        expired.refinementInstruction = "Keep this unsent edit"
+        expect(expired.blocksUnattendedUpdate(savedRecord: nil), "unsent text after expiry blocks update")
+        expired.refinementInstruction = ""
+        expect(expired.blocksUnattendedUpdate(savedRecord: nil, pendingWork: true), "work after expiry blocks update")
+        expired.setScreenshot(.init(png: Data([1]), pixelWidth: 1, pixelHeight: 1, width: 1, height: 1))
+        expect(expired.blocksUnattendedUpdate(savedRecord: nil), "screenshot after expiry blocks update")
+
         let historyOnly = QuickActionPanelState(restoring: savedRecord, context: nil,
             targetLanguage: .init(identifier: "en"), insertsAtCaret: true)
         expect(historyOnly.original == savedState.original && historyOnly.context == nil,
@@ -1476,8 +1502,17 @@ struct ComposerTests {
         let recreated = RewriteHistoryStore(
             directory: directory, keyLookup: { (recreatedKey, true) }, now: { timestamp })
         recreated.load()
-        expect(!FileManager.default.fileExists(atPath: file.path) && recreated.save(record),
-            "a key Keychain just created cannot open older history, so that file stops blocking saves")
+        expect((try? Data(contentsOf: file)) == before && recreated.needsReset && !recreated.save(record),
+            "a newly created key preserves existing history and blocks saves until reset")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        expect(!recreated.resetUnreadableHistory() && recreated.needsReset && !recreated.save(record),
+            "a failed reset leaves history blocked")
+        expect((try? Data(contentsOf: file)) == before, "a failed reset preserves the old history bytes")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        expect(recreated.resetUnreadableHistory()
+            && !FileManager.default.fileExists(atPath: file.path) && !recreated.needsReset && recreated.save(record),
+            "an explicit reset removes unreadable history and allows saving with the new key")
         let kept = try Data(contentsOf: file)
         let existing = RewriteHistoryStore(
             directory: directory, keyLookup: { (wrongKey, false) }, now: { timestamp })

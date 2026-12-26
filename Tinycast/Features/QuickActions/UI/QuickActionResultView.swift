@@ -120,7 +120,7 @@ struct QuickActionResultView: View {
                     height: panelHeight,
                     onSelect: selectHistory,
                     onActions: openHistoryMenu,
-                    onDelete: { coordinator.deleteComposerConversation($0, from: state) },
+                    onDelete: { id in Task { await coordinator.deleteComposerConversation(id, from: state) } },
                     onCollapse: toggleHistory)
                 Rectangle()
                     .fill(Theme.Colors.separator)
