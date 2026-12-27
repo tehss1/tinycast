@@ -59,6 +59,31 @@ extension DesignSystemSuite {
             #expect(presses == ["confirm", "confirm", "cancel", "tab", "backtab"])
         }
 
+        @Test func dialogRepeatsArrowKeys() throws {
+            let frame = NSRect(x: 0, y: 0, width: 300, height: 100)
+            let panel = DialogPanel(content: NSView(frame: frame), cornerRadius: Theme.Radius.dialog)
+            defer { panel.close() }
+            panel.handlesArrowKeys = true
+            var presses: [DialogPanel.Key] = []
+            panel.onKey = { presses.append($0) }
+            let keys: [(Int, String, DialogPanel.Key)] = [
+                (kVK_LeftArrow, "\u{F702}", .decrement), (kVK_DownArrow, "\u{F701}", .decrement),
+                (kVK_RightArrow, "\u{F703}", .increment), (kVK_UpArrow, "\u{F700}", .increment)
+            ]
+            for (code, characters, expected) in keys {
+                for repeats in [false, true] {
+                    let event = try #require(
+                        NSEvent.keyEvent(
+                            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                            windowNumber: panel.windowNumber, context: nil, characters: characters,
+                            charactersIgnoringModifiers: characters, isARepeat: repeats, keyCode: UInt16(code)))
+                    panel.sendEvent(event)
+                    #expect(presses.last == expected)
+                }
+            }
+            #expect(presses.count == 8)
+        }
+
         // MARK: Single-line input
 
         @Test func singleLineInputIsANativeField() throws {
