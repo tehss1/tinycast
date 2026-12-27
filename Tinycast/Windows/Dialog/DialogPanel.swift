@@ -50,7 +50,12 @@ final class DialogPanel: NSPanel, UpdateWorkWindow, AnimatedPanel {
             super.sendEvent(event)
             return
         }
-        if !event.isARepeat { onKey(key) }
+        switch key {
+        case .increment, .decrement:
+            onKey(key)
+        case .cancel, .confirm, .tab, .backtab:
+            if !event.isARepeat { onKey(key) }
+        }
     }
 
     private func dialogKey(for event: NSEvent) -> Key? {
